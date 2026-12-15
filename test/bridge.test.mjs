@@ -24,7 +24,7 @@ test('Origin allowlist blocks browser CSWSH origins and permits Spotify CEF', ()
   assert.equal(isAllowedOrigin('http://localhost:3000'), false);
 });
 
-test('Bridge enforces token & Origin checks and relays multi-client RPC calls', async () => {
+test('Bridge enforces Plan A Origin/Token policy and relays multi-client RPC calls', async () => {
   const token = 'test-secret-token-1234567890';
   const primary = new SpicetifyBridge({ port: 0, token, graphqlHashes: {} });
   const status = await primary.start();
@@ -32,7 +32,7 @@ test('Bridge enforces token & Origin checks and relays multi-client RPC calls', 
   const port = status.port;
 
   try {
-    // 1. Reject bad token
+    // 1. Reject bad token even from Spotify origin
     await assert.rejects(
       () =>
         new Promise((resolve, reject) => {
@@ -56,7 +56,35 @@ test('Bridge enforces token & Origin checks and relays multi-client RPC calls', 
         })
     );
 
-    // 3. Connect mock Spotify extension with valid origin + token
+    // 3. Reject non-browser (no Origin) client without token
+    await assert.rejects(
+      () =>
+        new Promise((resolve, reject) => {
+          const ws = new WebSocket(`ws://127.0.0.1:${port}/`);
+          ws.on('open', () => resolve());
+          ws.on('error', reject);
+        })
+    );
+
+    // 4. Reject HTTP /rpc without token
+    const unauthRpc = await fetch(`http://127.0.0.1:${port}/rpc`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ method: 'get_now_playing' }),
+    });
+    assert.equal(unauthRpc.status, 401);
+
+    // 5. Allow Spotify CEF origin without token (Marketplace zero-config install)
+    const marketplaceSpotify = new WebSocket(`ws://127.0.0.1:${port}/`, {
+      headers: { Origin: 'https://xpui.app.spotify.com' },
+    });
+    await new Promise((resolve, reject) => {
+      marketplaceSpotify.once('open', resolve);
+      marketplaceSpotify.once('error', reject);
+    });
+    marketplaceSpotify.close();
+
+    // 6. Connect mock Spotify extension with valid origin + token
     const mockSpotify = new WebSocket(`ws://127.0.0.1:${port}/?token=${token}`, {
       headers: { Origin: 'https://xpui.app.spotify.com' },
     });
@@ -82,11 +110,11 @@ test('Bridge enforces token & Origin checks and relays multi-client RPC calls', 
     const welcome = await welcomePromise;
     assert.equal(welcome.type, 'welcome');
 
-    // 4. Direct call through primary
+    // 7. Direct call through primary
     const res1 = await primary.call('get_now_playing', {});
     assert.equal(res1.echoMethod, 'get_now_playing');
 
-    // 5. Second bridge on same port automatically enters relay mode
+    // 8. Second bridge on same port automatically enters relay mode
     const relay = new SpicetifyBridge({ port, token, graphqlHashes: {} });
     const relayStatus = await relay.start();
     assert.equal(relayStatus.mode, 'relay');
@@ -99,6 +127,26 @@ test('Bridge enforces token & Origin checks and relays multi-client RPC calls', 
     mockSpotify.close();
   } finally {
     await primary.stop();
+  }
+});
+
+test('Bridge strict mode (requireWsToken) rejects Spotify origin without token', async () => {
+  const token = 'strict-secret-token-1234567890';
+  const strictBridge = new SpicetifyBridge({ port: 0, token, requireWsToken: true, graphqlHashes: {} });
+  const status = await strictBridge.start();
+  try {
+    await assert.rejects(
+      () =>
+        new Promise((resolve, reject) => {
+          const ws = new WebSocket(`ws://127.0.0.1:${status.port}/`, {
+            headers: { Origin: 'https://xpui.app.spotify.com' },
+          });
+          ws.on('open', () => resolve());
+          ws.on('error', reject);
+        })
+    );
+  } finally {
+    await strictBridge.stop();
   }
 });
 

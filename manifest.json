@@ -1,0 +1,25 @@
+[
+  {
+    "name": "Spicetify MCP",
+    "description": "Expose Spotify Desktop internal APIs to AI agents (Antigravity, Codex, Cursor, Claude) via MCP — no Developer App or OAuth required.",
+    "preview": "assets/preview.svg",
+    "main": "extension/spicetify-mcp.js",
+    "readme": "README.md",
+    "authors": [
+      {
+        "name": "Invis1ble-2",
+        "url": "https://github.com/Invis1ble-2"
+      }
+    ],
+    "tags": [
+      "mcp",
+      "ai",
+      "agent",
+      "api",
+      "remote",
+      "playlist",
+      "queue",
+      "utility"
+    ]
+  }
+]

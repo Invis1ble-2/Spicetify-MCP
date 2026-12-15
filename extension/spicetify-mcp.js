@@ -5,7 +5,8 @@
 (async function SpicetifyMCPBridge() {
   const DEFAULT_HOST = '127.0.0.1';
   const DEFAULT_PORT = Number('__SPICETIFY_MCP_PORT__') || 29487;
-  const DEFAULT_TOKEN = '__SPICETIFY_MCP_TOKEN__';
+  const RAW_DEFAULT_TOKEN = '__SPICETIFY_MCP_TOKEN__';
+  const DEFAULT_TOKEN = RAW_DEFAULT_TOKEN.startsWith('__SPICETIFY_') ? '' : RAW_DEFAULT_TOKEN;
   const STORAGE_PORT_KEY = 'spicetify-mcp:port';
   const STORAGE_TOKEN_KEY = 'spicetify-mcp:token';
 
@@ -855,7 +856,9 @@
     }
 
     const { host, port, token } = getBridgeConfig();
-    const url = `ws://${host}:${port}/?token=${encodeURIComponent(token)}`;
+    const url = token
+      ? `ws://${host}:${port}/?token=${encodeURIComponent(token)}`
+      : `ws://${host}:${port}/`;
     setConnectionState('connecting');
 
     let socket;

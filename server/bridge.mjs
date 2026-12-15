@@ -17,13 +17,18 @@ function safeEqual(a, b) {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
+export function isSpotifyOrigin(origin) {
+  if (!origin) return false;
+  if (ALLOWED_ORIGINS.has(origin)) return true;
+  if (origin.startsWith('spotify:')) return true;
+  return false;
+}
+
 export function isAllowedOrigin(origin) {
   // Non-browser local clients (e.g., local CLI / test client) omit Origin;
   // Spotify CEF sends https://xpui.app.spotify.com or spotify://...
   if (!origin) return true;
-  if (ALLOWED_ORIGINS.has(origin)) return true;
-  if (origin.startsWith('spotify:')) return true;
-  return false;
+  return isSpotifyOrigin(origin);
 }
 
 export class SpicetifyBridge {
@@ -31,6 +36,8 @@ export class SpicetifyBridge {
     this.host = options.host || DEFAULT_HOST;
     this.port = options.port ?? DEFAULT_PORT;
     this.token = options.token;
+    this.requireWsToken =
+      options.requireWsToken ?? process.env.SPICETIFY_MCP_REQUIRE_TOKEN === '1';
     this.requestTimeoutMs = options.requestTimeoutMs || 15000;
     this.graphqlHashes = options.graphqlHashes || loadSearchGraphQLHashes();
 
@@ -68,7 +75,10 @@ export class SpicetifyBridge {
       const queryToken = url.searchParams.get('token');
       const provided = typeof headerToken === 'string' ? headerToken : queryToken;
 
-      if (!safeEqual(provided, this.token)) {
+      const fromSpotify = isSpotifyOrigin(origin);
+      const tokenRequired = this.requireWsToken || !fromSpotify || Boolean(provided);
+
+      if (tokenRequired && !safeEqual(provided, this.token)) {
         socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
         socket.destroy();
         return;

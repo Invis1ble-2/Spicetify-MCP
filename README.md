@@ -25,11 +25,21 @@ Spotify Desktop Internal APIs (Player, Queue, RootlistAPI, PlaylistAPI, LibraryA
 
 ## Quick Start
 
+### Option 1: One-command CLI install (recommended)
+
 ```bash
+git clone https://github.com/Invis1ble-2/Spicetify-MCP.git
+cd Spicetify-MCP
 npm install
-node cli.mjs install   # Installs spicetify-mcp.js & runs spicetify apply
+node cli.mjs install   # Installs spicetify-mcp.js (with local token) & runs spicetify apply
 node cli.mjs doctor    # Checks setup & live Spotify Desktop connection
 ```
+
+### Option 2: Spicetify Marketplace install
+
+1. Install **Spicetify MCP** directly from the **Extensions** tab in Spicetify Marketplace.
+2. Clone this repo and run `npm install` (no need to copy tokens — Marketplace connections are authenticated via Spotify Desktop's browser-enforced `Origin`).
+3. Add the MCP server entry below to your AI client.
 
 ### MCP Client Config (Antigravity / Cursor / Claude Desktop)
 
@@ -71,5 +81,6 @@ node cli.mjs config                 # Print MCP client JSON snippet
 ## Security
 
 - Binds strictly to `127.0.0.1`.
-- Generates a per-machine random token in `~/.spicetify-mcp/config.json` (`0600`) and injects it only into the installed extension copy (never committed to git).
-- Enforces `Origin` allowlisting (`https://xpui.app.spotify.com` / `spotify:`) on WebSocket upgrades to block cross-site WebSocket hijacking (CSWSH).
+- Enforces `Origin` allowlisting (`https://xpui.app.spotify.com` / `spotify:`) on WebSocket upgrades to block cross-site WebSocket hijacking (CSWSH) from any browser tab.
+- Generates a per-machine random token in `~/.spicetify-mcp/config.json` (`0600`) that protects local `/rpc` and `/health` endpoints automatically across multi-agent instances.
+- Installing via `node cli.mjs install` also injects the local token into the extension automatically; direct Marketplace installs connect seamlessly via Spotify's enforced `Origin`. Set `SPICETIFY_MCP_REQUIRE_TOKEN=1` to strictly require a token on WebSocket upgrades as well.
