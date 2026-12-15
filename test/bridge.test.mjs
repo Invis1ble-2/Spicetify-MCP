@@ -1,0 +1,181 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import WebSocket from 'ws';
+import { isAllowedOrigin, SpicetifyBridge } from '../server/bridge.mjs';
+import { loadSearchGraphQLHashes } from '../server/hash-loader.mjs';
+import { createSpicetifyMcpServer } from '../server/mcp-server.mjs';
+
+test('hash-loader extracts GraphQL search hashes from local Spotify XPUI', () => {
+  const hashes = loadSearchGraphQLHashes();
+  for (const name of ['searchDesktop', 'searchTracks', 'searchArtists', 'searchAlbums', 'searchPlaylists']) {
+    assert.ok(hashes[name], `Expected hash for ${name}`);
+    assert.equal(hashes[name].operation, 'query');
+    assert.match(hashes[name].sha256Hash, /^[0-9a-f]{64}$/);
+  }
+});
+
+test('Origin allowlist blocks browser CSWSH origins and permits Spotify CEF', () => {
+  assert.equal(isAllowedOrigin('https://xpui.app.spotify.com'), true);
+  assert.equal(isAllowedOrigin('spotify://app'), true);
+  assert.equal(isAllowedOrigin(undefined), true);
+  assert.equal(isAllowedOrigin('https://evil.example.com'), false);
+  assert.equal(isAllowedOrigin('http://localhost:3000'), false);
+});
+
+test('Bridge enforces token & Origin checks and relays multi-client RPC calls', async () => {
+  const token = 'test-secret-token-1234567890';
+  const primary = new SpicetifyBridge({ port: 0, token, graphqlHashes: {} });
+  const status = await primary.start();
+  assert.equal(status.mode, 'primary');
+  const port = status.port;
+
+  try {
+    // 1. Reject bad token
+    await assert.rejects(
+      () =>
+        new Promise((resolve, reject) => {
+          const ws = new WebSocket(`ws://127.0.0.1:${port}/?token=wrong`, {
+            headers: { Origin: 'https://xpui.app.spotify.com' },
+          });
+          ws.on('open', () => resolve());
+          ws.on('error', reject);
+        })
+    );
+
+    // 2. Reject evil origin even with valid token
+    await assert.rejects(
+      () =>
+        new Promise((resolve, reject) => {
+          const ws = new WebSocket(`ws://127.0.0.1:${port}/?token=${token}`, {
+            headers: { Origin: 'https://evil.example.com' },
+          });
+          ws.on('open', () => resolve());
+          ws.on('error', reject);
+        })
+    );
+
+    // 3. Connect mock Spotify extension with valid origin + token
+    const mockSpotify = new WebSocket(`ws://127.0.0.1:${port}/?token=${token}`, {
+      headers: { Origin: 'https://xpui.app.spotify.com' },
+    });
+
+    const welcomePromise = new Promise((resolve) => {
+      mockSpotify.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString('utf8'));
+        if (msg.type === 'welcome') resolve(msg);
+        if (msg.type === 'request') {
+          mockSpotify.send(
+            JSON.stringify({
+              type: 'response',
+              id: msg.id,
+              result: { echoMethod: msg.method, echoParams: msg.params },
+            })
+          );
+        }
+      });
+    });
+
+    await new Promise((resolve) => mockSpotify.once('open', resolve));
+    mockSpotify.send(JSON.stringify({ type: 'hello', meta: { spicetifyVersion: '2.46.7' } }));
+    const welcome = await welcomePromise;
+    assert.equal(welcome.type, 'welcome');
+
+    // 4. Direct call through primary
+    const res1 = await primary.call('get_now_playing', {});
+    assert.equal(res1.echoMethod, 'get_now_playing');
+
+    // 5. Second bridge on same port automatically enters relay mode
+    const relay = new SpicetifyBridge({ port, token, graphqlHashes: {} });
+    const relayStatus = await relay.start();
+    assert.equal(relayStatus.mode, 'relay');
+
+    const res2 = await relay.call('search', { query: 'daft punk', type: 'track' });
+    assert.equal(res2.echoMethod, 'search');
+    assert.equal(res2.echoParams.query, 'daft punk');
+
+    await relay.stop();
+    mockSpotify.close();
+  } finally {
+    await primary.stop();
+  }
+});
+
+test('MCP Server exposes all 12 tools + 1 resource and handles calls cleanly', async () => {
+  const token = 'mcp-test-token-1234567890';
+  const bridge = new SpicetifyBridge({ port: 0, token, graphqlHashes: {} });
+  const status = await bridge.start();
+
+  const mockSpotify = new WebSocket(`ws://127.0.0.1:${status.port}/?token=${token}`, {
+    headers: { Origin: 'https://xpui.app.spotify.com' },
+  });
+  mockSpotify.on('message', (raw) => {
+    const msg = JSON.parse(raw.toString('utf8'));
+    if (msg.type === 'request') {
+      mockSpotify.send(
+        JSON.stringify({
+          type: 'response',
+          id: msg.id,
+          result: { ok: true, method: msg.method, params: msg.params },
+        })
+      );
+    }
+  });
+  await new Promise((resolve) => mockSpotify.once('open', resolve));
+
+  const mcpServer = createSpicetifyMcpServer(bridge);
+  const client = new Client({ name: 'test-client', version: '0.1.0' });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+
+  try {
+    await Promise.all([mcpServer.connect(serverTransport), client.connect(clientTransport)]);
+
+    const { tools } = await client.listTools();
+    const names = tools.map((t) => t.name).sort();
+    assert.deepEqual(names, [
+      'add_to_queue',
+      'add_tracks_to_playlist',
+      'create_playlist',
+      'get_now_playing',
+      'get_playlist_tracks',
+      'get_queue',
+      'list_playlists_tree',
+      'navigate_to',
+      'play_uri',
+      'playback_control',
+      'remove_tracks_from_playlist',
+      'search',
+    ]);
+
+    const { resources } = await client.listResources();
+    assert.equal(resources.length, 1);
+    assert.equal(resources[0].uri, 'spotify://now-playing');
+
+    // Call a tool
+    const searchRes = await client.callTool({
+      name: 'search',
+      arguments: { query: 'Nujabes', type: 'track', limit: 5 },
+    });
+    assert.equal(searchRes.isError, undefined);
+    const parsed = JSON.parse(searchRes.content[0].text);
+    assert.equal(parsed.method, 'search');
+    assert.equal(parsed.params.query, 'Nujabes');
+
+    // Validation check on remove_tracks_from_playlist when neither items nor trackUris provided
+    const badRemove = await client.callTool({
+      name: 'remove_tracks_from_playlist',
+      arguments: { playlistUri: 'spotify:playlist:test' },
+    });
+    assert.equal(badRemove.isError, true);
+
+    // Read resource
+    const resRead = await client.readResource({ uri: 'spotify://now-playing' });
+    const resData = JSON.parse(resRead.contents[0].text);
+    assert.equal(resData.method, 'get_now_playing');
+  } finally {
+    mockSpotify.close();
+    await client.close();
+    await bridge.stop();
+  }
+});

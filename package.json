@@ -1,0 +1,24 @@
+{
+  "name": "spicetify-mcp",
+  "version": "0.1.0",
+  "description": "Lightweight MCP server bridging AI agents to Spotify Desktop via Spicetify internal APIs",
+  "type": "module",
+  "bin": {
+    "spicetify-mcp": "./server/index.mjs",
+    "spicetify-mcp-cli": "./cli.mjs"
+  },
+  "scripts": {
+    "start": "node ./server/index.mjs",
+    "install-ext": "node ./cli.mjs install",
+    "uninstall-ext": "node ./cli.mjs uninstall",
+    "doctor": "node ./cli.mjs doctor",
+    "test": "node --test ./test/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "ws": "^8.18.0"
+  }
+}
