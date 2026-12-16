@@ -78,6 +78,14 @@ args = ["/absolute/path/to/Spicetify-MCP/server/index.mjs"]
   - `dj_audio_console` — Read/write global Crossfade (`0–12000ms`), Automix, Gapless, and real-time 6-band Equalizer (`60Hz–15kHz`, `-12..+12 dB`) with timed smooth EQ sweeps.
   - `batch_analyze_playlist_dj` — Fast BPM, Camelot key, mixability, and adjacent flow-score scan across an entire playlist (or `"liked"`).
 
+## AI DJ Agent Skill
+
+A ready-to-use Agent Skill encoding the full visual 3-band waveform DJ workflow, cliff-edge bass-swap recipes, Camelot/BPM rules, and Spotify Desktop Tuna stability constraints is included in [`skills/spotify-dj/`](./skills/spotify-dj/SKILL.md).
+
+Copy `skills/spotify-dj` into your agent's global skills folder to activate it across all conversations:
+- **Antigravity**: `~/.agents/skills/spotify-dj`
+- **Codex**: `~/.codex/skills/spotify-dj`
+
 ## CLI Commands
 
 ```bash
