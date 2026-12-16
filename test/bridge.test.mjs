@@ -150,7 +150,7 @@ test('Bridge strict mode (requireWsToken) rejects Spotify origin without token',
   }
 });
 
-test('MCP Server exposes all 12 tools + 1 resource and handles calls cleanly', async () => {
+test('MCP Server exposes all 19 tools + 1 resource and handles calls cleanly', async () => {
   const token = 'mcp-test-token-1234567890';
   const bridge = new SpicetifyBridge({ port: 0, token, graphqlHashes: {} });
   const status = await bridge.start();
@@ -184,16 +184,23 @@ test('MCP Server exposes all 12 tools + 1 resource and handles calls cleanly', a
     assert.deepEqual(names, [
       'add_to_queue',
       'add_tracks_to_playlist',
+      'analyze_dj_transition',
+      'batch_analyze_playlist_dj',
       'create_playlist',
+      'dj_audio_console',
+      'dj_live_switch',
       'get_now_playing',
       'get_playlist_tracks',
       'get_queue',
+      'get_track_dj_brief',
       'list_playlists_tree',
       'navigate_to',
       'play_uri',
       'playback_control',
+      'preview_dj_transition',
       'remove_tracks_from_playlist',
       'search',
+      'set_playlist_mix',
     ]);
 
     const { resources } = await client.listResources();
@@ -216,6 +223,27 @@ test('MCP Server exposes all 12 tools + 1 resource and handles calls cleanly', a
       arguments: { playlistUri: 'spotify:playlist:test' },
     });
     assert.equal(badRemove.isError, true);
+
+    // Validate DJ preview_dj_transition style name resolution & beat snap forwarding
+    const previewRes = await client.callTool({
+      name: 'preview_dj_transition',
+      arguments: {
+        action: 'play',
+        trackAUri: 'spotify:track:aaa',
+        trackBUri: 'spotify:track:bbb',
+        preset: 'EchoCut',
+        eqStyle: 'center_bass_swap',
+        loopingStyle: 'HalvingEnd',
+        snapToBeat: false,
+        durationBars: 8,
+      },
+    });
+    assert.equal(previewRes.isError, undefined);
+    const previewParsed = JSON.parse(previewRes.content[0].text);
+    assert.equal(previewParsed.method, 'dj_preview_transition');
+    assert.equal(previewParsed.params.presetId, 15);
+    assert.equal(previewParsed.params.eqStyleId, 4);
+    assert.equal(previewParsed.params.loopingStyleId, 5);
 
     // Read resource
     const resRead = await client.readResource({ uri: 'spotify://now-playing' });

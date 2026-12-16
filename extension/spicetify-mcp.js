@@ -769,7 +769,841 @@
         removed: targets,
       };
     },
+
+    // =========================================================
+    // 4. AI DJ Engine Handlers (v2)
+    // =========================================================
+
+    async dj_fetch_track_raw({
+      uri,
+      includeAudioAnalysis = true,
+      includeLyrics = true,
+      includeWaveform = true,
+    } = {}) {
+      const nowState = Spicetify.Platform?.PlayerAPI?.getState?.() || {};
+      const nowItem = nowState.item || Spicetify.Player?.data?.item || null;
+      const targetUri = uri || nowItem?.uri;
+      if (!targetUri || !targetUri.startsWith('spotify:track:')) {
+        throw new Error('A valid spotify:track:... URI is required (or start playing a track first).');
+      }
+      const trackId = targetUri.split(':')[2];
+      const mixApi = getPlaylistMixingApi();
+      const metaExt = getMetadataExtensionsApi(mixApi);
+
+      // Build basic track info from nowPlaying if matching, else best-effort fetch
+      let trackInfo = null;
+      if (nowItem?.uri === targetUri) {
+        trackInfo = formatPlayerTrack(nowItem);
+      }
+
+      const extIds = [217, 219, 222]; // BEATS, MIXABILITY, AUDIO_ATTRIBUTES_V2
+      if (includeWaveform) extIds.push(237); // THREEBAND_WAVEFORMS
+
+      const [extData, audioData, lyrics, metaFallback] = await Promise.all([
+        fetchTrackMetadataExtensions(metaExt, targetUri, extIds),
+        includeAudioAnalysis
+          ? Spicetify.getAudioData(targetUri)
+              .then((d) =>
+                d
+                  ? {
+                      track: d.track || null,
+                      bars: (d.bars || []).map((b) => ({ start: b.start, duration: b.duration })),
+                      beats: (d.beats || []).map((b) => ({ start: b.start, duration: b.duration })),
+                      sections: d.sections || [],
+                      segments: (d.segments || []).map((s) => ({
+                        start: s.start,
+                        duration: s.duration,
+                        loudness_max: s.loudness_max,
+                        pitches: s.pitches,
+                        timbre: s.timbre,
+                      })),
+                    }
+                  : null
+              )
+              .catch(() => null)
+          : Promise.resolve(null),
+        includeLyrics
+          ? Spicetify.CosmosAsync.get(
+              `https://spclient.wg.spotify.com/color-lyrics/v2/track/${trackId}?format=json&vocalRemoval=false&market=from_token`
+            ).catch(() => null)
+          : Promise.resolve(null),
+        !trackInfo
+          ? fetchTrackMetaFallback(targetUri, trackId)
+          : Promise.resolve(null),
+      ]);
+
+      return {
+        uri: targetUri,
+        track: trackInfo || metaFallback || { uri: targetUri, name: null, artists: [], durationMs: null },
+        beats: extData[217] || null,
+        mixable: extData[219]?.mixable ?? null,
+        audioAttributes: extData[222] || null,
+        waveform: extData[237]
+          ? {
+              sampleRate: extData[237].sampleRate || 44100,
+              sampleWindowSizeMs: extData[237].sampleWindowSizeMs || 20,
+              lows: Array.from(extData[237].lows || []),
+              mids: Array.from(extData[237].mids || []),
+              highs: Array.from(extData[237].highs || []),
+            }
+          : null,
+        audioData,
+        lyrics,
+      };
+    },
+
+    async dj_get_native_transition_candidates({ trackAUri, trackBUri } = {}) {
+      if (!trackAUri || !trackBUri) {
+        throw new Error('trackAUri and trackBUri are required');
+      }
+      const mixApi = requirePlaylistMixingApi();
+      try {
+        return await mixApi.getAutoTransitionCandidatesForTrackPair(trackAUri, trackBUri);
+      } catch {
+        const autoTransition = await mixApi.getAutoTransitionForTrackPair(trackAUri, trackBUri);
+        return { autoTransition, beatmatchedCandidate: null, beatmatchOverrideAllowed: false };
+      }
+    },
+
+    async dj_preview_transition(params = {}) {
+      const { action = 'play' } = params;
+      const mixApi = requirePlaylistMixingApi();
+
+      if (action === 'stop') {
+        await mixApi.cleanupTransitionPreview();
+        return {
+          ok: true,
+          action: 'stop',
+          active: Boolean(mixApi.isTransitionPreviewActive?.()),
+          state: mixApi.getTransitionPreviewState?.() || null,
+        };
+      }
+
+      if (action === 'status') {
+        return {
+          ok: true,
+          action: 'status',
+          active: Boolean(mixApi.isTransitionPreviewActive?.()),
+          state: mixApi.getTransitionPreviewState?.() || null,
+          progress: mixApi.getTransitionPreviewProgress?.() || null,
+        };
+      }
+
+      const { trackAUri, trackBUri, contextUri } = params;
+      if (!trackAUri || !trackBUri) {
+        throw new Error('trackAUri and trackBUri are required for action="play"');
+      }
+
+      const recipe = await buildNativeTransitionRecipe(mixApi, params);
+      await mixApi.playTransitionPreview(recipe, contextUri || trackAUri, trackAUri, trackBUri);
+      await sleep(180);
+
+      return {
+        ok: true,
+        action: 'play',
+        recipe,
+        previewState: mixApi.getTransitionPreviewState?.() || null,
+      };
+    },
+
+    async dj_set_playlist_mix(params = {}) {
+      const { playlistUri, action } = params;
+      if (!playlistUri) throw new Error('playlistUri is required');
+      const mixApi = requirePlaylistMixingApi();
+
+      if (action === 'enable') {
+        await mixApi.setMixState(playlistUri, true);
+        return { ok: true, playlistUri, mixEnabled: true };
+      }
+      if (action === 'disable') {
+        await mixApi.setMixState(playlistUri, false);
+        return { ok: true, playlistUri, mixEnabled: false };
+      }
+
+      // Resolve adjacent pair (trackA -> trackB) & uid inside playlist
+      const pair = await resolvePlaylistTransitionPair(playlistUri, params);
+
+      if (action === 'get_transition') {
+        const composed = await mixApi.getComposedTransitionForTrackPair(
+          playlistUri,
+          pair.trackAUri,
+          pair.trackBUri,
+          { trackAUid: pair.trackAUid }
+        );
+        return { ok: true, playlistUri, pair, transition: composed };
+      }
+
+      if (action === 'play_transition') {
+        await mixApi.playTransition(pair.trackAUri, pair.trackBUri, playlistUri, {
+          trackAUid: pair.trackAUid,
+          trackBUid: pair.trackBUid,
+        });
+        await sleep(180);
+        return {
+          ok: true,
+          action: 'play_transition',
+          playlistUri,
+          pair,
+          nowPlaying: await handlers.get_now_playing(),
+        };
+      }
+
+      if (action === 'set_transition') {
+        if (params.mode === 'reset_auto') {
+          await mixApi.setTransitionForTrack(playlistUri, pair.trackAUid, undefined);
+          return { ok: true, action: 'reset_auto', playlistUri, pair };
+        }
+
+        const recipe = await buildNativeTransitionRecipe(mixApi, {
+          ...params,
+          trackAUri: pair.trackAUri,
+          trackBUri: pair.trackBUri,
+          trackARowId: pair.trackAUid,
+          trackBRowId: pair.trackBUid,
+        });
+        await mixApi.setTransitionForTrack(playlistUri, pair.trackAUid, recipe);
+        return { ok: true, action: 'set_transition', playlistUri, pair, recipe };
+      }
+
+      throw new Error(`Unsupported dj_set_playlist_mix action: ${action}`);
+    },
+
+    async dj_live_switch({
+      targetUri,
+      contextUri,
+      mode = 'smooth_fade',
+      startAtMs = 0,
+      fadeOutMs = 1800,
+      fadeInMs = 1500,
+      curve = 'scurve',
+      eqSweep = 'none',
+      crossfadeMs = 5000,
+    } = {}) {
+      if (!targetUri) throw new Error('targetUri is required');
+      const gen = ++liveSwitchGeneration;
+
+      if (mode === 'crossfade') {
+        const playback = Spicetify.Platform?.SettingsAPI?.playback;
+        if (playback?.audioCrossfade && playback?.audioCrossfadeMs) {
+          const clampedMs = Math.max(1000, Math.min(12000, Math.round(crossfadeMs)));
+          await playback.audioCrossfade.setValue(true);
+          await playback.audioCrossfadeMs.setValue(clampedMs);
+        }
+        await Spicetify.addToQueue([{ uri: targetUri }]);
+        await sleep(120);
+        Spicetify.Player.next();
+        await sleep(300);
+        if (startAtMs > 0) {
+          Spicetify.Player.seek(startAtMs);
+        }
+        return {
+          ok: true,
+          mode: 'crossfade',
+          targetUri,
+          crossfadeMs,
+          startAtMs,
+          nowPlaying: await handlers.get_now_playing(),
+        };
+      }
+
+      // Default: smooth_fade (high-FPS volume curve + optional real-time EQ sweep + exact cue jump)
+      const startVol = Number(Spicetify.Player.getVolume?.() ?? Spicetify.Platform?.PlaybackAPI?._volume ?? 0.8);
+      const safeVol = Number.isFinite(startVol) && startVol > 0.05 ? startVol : 0.8;
+      const eqApi = eqSweep !== 'none' ? Spicetify.Platform?.EqualizerAPI : null;
+      const prevEq = eqApi ? await captureEqSnapshot(eqApi) : null;
+
+      try {
+        if (eqApi && prevEq && !prevEq.enabled) {
+          eqApi.setEnabledState?.(true);
+        }
+
+        // Phase 1: Fade out current track (+ optional EQ sweep)
+        if (fadeOutMs > 0 && Spicetify.Player.isPlaying?.()) {
+          await runAudioRamp({
+            durationMs: Math.min(10000, fadeOutMs),
+            curve,
+            isCancelled: () => gen !== liveSwitchGeneration,
+            onStep: (t) => {
+              Spicetify.Player.setVolume(Math.max(0.01, safeVol * (1 - t)));
+              if (eqApi && prevEq) applyEqSweepStep(eqApi, prevEq, eqSweep, t);
+            },
+          });
+        }
+
+        if (gen !== liveSwitchGeneration) {
+          return { ok: false, cancelled: true, targetUri };
+        }
+
+        // Phase 2: Switch track & cue to startAtMs
+        if (contextUri && Spicetify.Platform?.PlayerAPI?.play) {
+          await Spicetify.Platform.PlayerAPI.play(
+            { uri: contextUri },
+            {},
+            { skipTo: { uri: targetUri }, ...(startAtMs > 0 ? { seekTo: startAtMs } : {}) }
+          );
+        } else {
+          await Spicetify.Player.playUri(targetUri, {}, {});
+          // Wait briefly for track load before seeking to exact cue point
+          for (let i = 0; i < 15; i++) {
+            const curUri = Spicetify.Platform?.PlayerAPI?.getState?.()?.item?.uri;
+            if (curUri === targetUri) break;
+            await sleep(80);
+          }
+          if (startAtMs > 0) {
+            Spicetify.Player.seek(startAtMs);
+          }
+        }
+
+        // Phase 3: Smooth fade in + restore EQ
+        if (fadeInMs > 0) {
+          await runAudioRamp({
+            durationMs: Math.min(10000, fadeInMs),
+            curve,
+            isCancelled: () => gen !== liveSwitchGeneration,
+            onStep: (t) => {
+              Spicetify.Player.setVolume(Math.max(0.01, safeVol * t));
+              if (eqApi && prevEq) applyEqSweepStep(eqApi, prevEq, eqSweep, 1 - t);
+            },
+          });
+        }
+
+        return {
+          ok: true,
+          mode: 'smooth_fade',
+          targetUri,
+          startAtMs,
+          fadeOutMs,
+          fadeInMs,
+          curve,
+          eqSweep,
+          nowPlaying: await handlers.get_now_playing(),
+        };
+      } finally {
+        // Always restore user's original volume & EQ even on error/cancellation
+        if (gen === liveSwitchGeneration) {
+          try {
+            Spicetify.Player.setVolume(safeVol);
+          } catch {
+            // ignore
+          }
+          if (eqApi && prevEq) {
+            restoreEqSnapshot(eqApi, prevEq);
+          }
+        }
+      }
+    },
+
+    async dj_audio_console(params = {}) {
+      const { action = 'get' } = params;
+      const playback = Spicetify.Platform?.SettingsAPI?.playback || null;
+      const eqApi = Spicetify.Platform?.EqualizerAPI || null;
+
+      if (action === 'set') {
+        if (playback) {
+          if (typeof params.crossfade === 'boolean' && playback.audioCrossfade?.setValue) {
+            await playback.audioCrossfade.setValue(params.crossfade);
+          }
+          if (typeof params.crossfadeMs === 'number' && playback.audioCrossfadeMs?.setValue) {
+            const ms = Math.max(0, Math.min(12000, Math.round(params.crossfadeMs)));
+            await playback.audioCrossfadeMs.setValue(ms);
+          }
+          if (typeof params.automix === 'boolean' && playback.autoMix?.setValue) {
+            await playback.autoMix.setValue(params.automix);
+          }
+          if (typeof params.gapless === 'boolean' && playback.gapless?.setValue) {
+            await playback.gapless.setValue(params.gapless);
+          }
+        }
+
+        if (eqApi) {
+          if (typeof params.eqEnabled === 'boolean') {
+            eqApi.setEnabledState?.(params.eqEnabled);
+          }
+          if (typeof params.eqPreset === 'string' && params.eqPreset) {
+            eqApi.setActivePreset?.(params.eqPreset);
+          }
+          if (params.eqBands && typeof params.eqBands === 'object') {
+            const targetMap = buildEqBandTargets(params.eqBands);
+            const sweepMs = Math.max(0, Math.min(10000, Math.round(params.eqSweepMs || 0)));
+            if (sweepMs > 0) {
+              const startSnap = await captureEqSnapshot(eqApi);
+              await runAudioRamp({
+                durationMs: sweepMs,
+                curve: 'scurve',
+                isCancelled: () => false,
+                onStep: (t) => {
+                  for (const [key, targetVal] of Object.entries(targetMap)) {
+                    const fromVal = startSnap.gains[key] ?? 0;
+                    eqApi.setFilterGain(key, Number((fromVal + (targetVal - fromVal) * t).toFixed(1)));
+                  }
+                },
+              });
+            } else {
+              for (const [key, targetVal] of Object.entries(targetMap)) {
+                eqApi.setFilterGain(key, targetVal);
+              }
+            }
+          }
+        }
+        await sleep(100);
+      }
+
+      // Read current state
+      const playbackState = {};
+      if (playback) {
+        for (const [label, key] of [
+          ['crossfade', 'audioCrossfade'],
+          ['crossfadeMs', 'audioCrossfadeMs'],
+          ['automix', 'autoMix'],
+          ['gapless', 'gapless'],
+          ['monoAudio', 'monoAudio'],
+        ]) {
+          try {
+            playbackState[label] = await playback[key]?.getValue?.();
+          } catch {
+            playbackState[label] = null;
+          }
+        }
+      }
+
+      let eqState = null;
+      if (eqApi) {
+        const active = eqApi.getActivePreset?.() || null;
+        let enabled = null;
+        try {
+          enabled = await eqApi.enabledValue?.getValue?.();
+        } catch {
+          enabled = null;
+        }
+        eqState = {
+          enabled,
+          presetKey: active?.key || null,
+          displayName: active?.displayName || null,
+          bands: (active?.filters || []).map((f) => ({
+            frequency: f.frequency,
+            key: f.key,
+            gainDb: f.gain,
+          })),
+        };
+      }
+
+      return {
+        ok: true,
+        action,
+        playback: playbackState,
+        equalizer: eqState,
+      };
+    },
+
+    async dj_batch_playlist_features({ playlistUri, offset = 0, limit = 50 } = {}) {
+      if (!playlistUri) throw new Error('playlistUri is required');
+      const page = await handlers.get_playlist_tracks({ playlistUri, offset, limit });
+      const mixApi = getPlaylistMixingApi();
+      const metaExt = getMetadataExtensionsApi(mixApi);
+
+      const tracks = page.items || page.tracks || [];
+      const trackUris = tracks.map((t) => t.uri).filter((u) => u && u.startsWith('spotify:track:'));
+
+      // Batch fetch AUDIO_ATTRIBUTES_V2 (222) and MIXABILITY (219) in chunks of 20
+      const attrMap = new Map();
+      const mixMap = new Map();
+      if (metaExt?.fetch && trackUris.length > 0) {
+        const CHUNK = 20;
+        for (let i = 0; i < trackUris.length; i += CHUNK) {
+          const chunk = trackUris.slice(i, i + CHUNK);
+          const tuples = [];
+          for (const u of chunk) {
+            tuples.push([u, 222], [u, 219]);
+          }
+          try {
+            const res = await metaExt.fetch(...tuples);
+            for (const u of chunk) {
+              if (res?.[u]?.[222]) attrMap.set(u, res[u][222]);
+              if (res?.[u]?.[219]) mixMap.set(u, res[u][219]);
+            }
+          } catch {
+            // Fallback per-track in parallel if batch call rejects
+            await Promise.allSettled(
+              chunk.map(async (u) => {
+                const one = await fetchTrackMetadataExtensions(metaExt, u, [222, 219]);
+                if (one[222]) attrMap.set(u, one[222]);
+                if (one[219]) mixMap.set(u, one[219]);
+              })
+            );
+          }
+        }
+      }
+
+      const enriched = tracks.map((t) => {
+        const attr = attrMap.get(t.uri);
+        const mix = mixMap.get(t.uri);
+        return {
+          index: t.index,
+          uri: t.uri,
+          uid: t.uid,
+          name: t.name,
+          artists: t.artists,
+          durationMs: t.durationMs,
+          bpm: Number.isFinite(attr?.bpm) ? Number(attr.bpm.toFixed(2)) : null,
+          key: attr?.key?.key
+            ? `${attr.key.key}${
+                attr.key.camelotKey?.value
+                  ? attr.key.camelotKey.value.endsWith('A')
+                    ? ' Minor'
+                    : ' Major'
+                  : attr.key.mode === 1
+                    ? ' Minor'
+                    : ' Major'
+              }`
+            : null,
+          camelot: attr?.key?.camelotKey?.value || null,
+          mixable: mix?.mixable ?? null,
+        };
+      });
+
+      return {
+        playlist: {
+          uri: page.playlist?.uri || playlistUri,
+          name: page.playlist?.name || null,
+          totalLength: page.total ?? page.playlist?.totalLength ?? enriched.length,
+          offset: page.offset ?? offset,
+          limit: page.limit ?? limit,
+        },
+        tracks: enriched,
+      };
+    },
   };
+
+  // =========================================================
+  // AI DJ Internal Helpers
+  // =========================================================
+
+  let liveSwitchGeneration = 0;
+
+  const EQ_BAND_KEYS = {
+    hz60: 'audio.equalizer.low_shelf_gain_v2',
+    hz150: 'audio.equalizer.low_peak_gain_v2',
+    hz400: 'audio.equalizer.low_mid_peak_gain_v2',
+    hz1000: 'audio.equalizer.high_mid_peak_gain_v2',
+    hz2400: 'audio.equalizer.high_peak_gain_v2',
+    hz15000: 'audio.equalizer.high_shelf_gain_v2',
+  };
+
+  function getPlaylistMixingApi() {
+    let api = Spicetify.Platform?.PlaylistMixingAPI || null;
+    if (!api && Spicetify.Platform?.Registry?.resolve) {
+      try {
+        api = Spicetify.Platform.Registry.resolve(Symbol.for('PlaylistMixingAPI'));
+      } catch {
+        api = null;
+      }
+    }
+    return api;
+  }
+
+  function requirePlaylistMixingApi() {
+    const api = getPlaylistMixingApi();
+    if (!api) {
+      throw new Error('PlaylistMixingAPI is not available on this Spotify client version or account.');
+    }
+    return api;
+  }
+
+  function getMetadataExtensionsApi(mixApi) {
+    if (mixApi?._metadataExtensionsAPI) return mixApi._metadataExtensionsAPI;
+    if (Spicetify.Platform?.Registry?.resolve) {
+      try {
+        return Spicetify.Platform.Registry.resolve(Symbol.for('MetadataExtensions'));
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+
+  async function fetchTrackMetaFallback(trackUri, trackId) {
+    // Prefer Spotify internal spclient metadata/4 (no Web API OAuth/rate-limit issues)
+    try {
+      const hexId = Spicetify.URI.idToHex?.(trackId);
+      if (hexId) {
+        const meta = await Spicetify.CosmosAsync.get(
+          `https://spclient.wg.spotify.com/metadata/4/track/${hexId}?market=from_token`
+        );
+        if (meta?.name) {
+          return {
+            uri: trackUri,
+            name: meta.name,
+            artists: (meta.artist || []).map((a) => ({
+              name: a.name || null,
+              uri: a.gid ? `spotify:artist:${Spicetify.URI.hexToId?.(a.gid) || ''}` : null,
+            })),
+            durationMs: meta.duration ?? null,
+          };
+        }
+      }
+    } catch {
+      // fall through
+    }
+    try {
+      const t = await Spicetify.CosmosAsync.get(`https://api.spotify.com/v1/tracks/${trackId}`);
+      if (t?.name) {
+        return {
+          uri: t.uri || trackUri,
+          name: t.name,
+          artists: (t.artists || []).map((a) => ({ name: a.name, uri: a.uri })),
+          durationMs: t.duration_ms ?? null,
+        };
+      }
+    } catch {
+      // ignore
+    }
+    return null;
+  }
+
+  async function fetchTrackMetadataExtensions(metaExt, trackUri, extIds) {
+    const out = {};
+    if (!metaExt?.fetch) return out;
+    try {
+      const res = await metaExt.fetch(...extIds.map((id) => [trackUri, id]));
+      for (const id of extIds) {
+        if (res?.[trackUri]?.[id] !== undefined) out[id] = res[trackUri][id];
+      }
+      return out;
+    } catch {
+      await Promise.allSettled(
+        extIds.map(async (id) => {
+          const res = await metaExt.fetch([trackUri, id]);
+          if (res?.[trackUri]?.[id] !== undefined) out[id] = res[trackUri][id];
+        })
+      );
+      return out;
+    }
+  }
+
+  async function buildNativeTransitionRecipe(mixApi, params) {
+    const {
+      trackAUri,
+      trackBUri,
+      trackARowId,
+      trackBRowId,
+      mode = 'auto',
+      startAMs,
+      startBMs,
+      durationMs,
+      durationBars,
+      beatmatch,
+      presetId,
+      volumeStyleId,
+      eqStyleId,
+      filterFxStyleId,
+      fxStyleId,
+      loopingStyleId,
+    } = params;
+
+    let candidates = null;
+    try {
+      candidates = await mixApi.getAutoTransitionCandidatesForTrackPair(trackAUri, trackBUri);
+    } catch {
+      const autoTransition = await mixApi.getAutoTransitionForTrackPair(trackAUri, trackBUri);
+      candidates = { autoTransition, beatmatchedCandidate: null };
+    }
+
+    const base =
+      mode === 'long'
+        ? candidates?.beatmatchedCandidate || candidates?.autoTransition
+        : candidates?.autoTransition || candidates?.beatmatchedCandidate;
+
+    if (!base?.overlap) {
+      throw new Error(`Spotify could not compute a transition baseline for ${trackAUri} -> ${trackBUri}`);
+    }
+
+    let maxLen = 35000;
+    try {
+      const m = await mixApi.getMaxTransitionLength();
+      if (Number.isFinite(m) && m > 0) maxLen = m;
+    } catch {
+      // default 35000ms
+    }
+
+    const overlap = { ...base.overlap };
+    if (trackARowId) overlap.trackARowId = trackARowId;
+    if (trackBRowId) overlap.trackBRowId = trackBRowId;
+
+    if (Number.isFinite(startAMs)) overlap.startAMs = Math.max(0, Math.round(startAMs));
+    if (Number.isFinite(startBMs)) overlap.startBMs = Math.max(0, Math.round(startBMs));
+
+    const bpmA = overlap.bpmA || 0;
+    if (Number.isFinite(durationBars) && durationBars > 0) {
+      overlap.durationBars = durationBars;
+      if (!Number.isFinite(durationMs) && bpmA > 0) {
+        overlap.durationMs = Math.min(maxLen, Math.max(500, Math.round(durationBars * 4 * (60000 / bpmA))));
+      }
+    }
+    if (Number.isFinite(durationMs) && durationMs > 0) {
+      overlap.durationMs = Math.min(maxLen, Math.max(500, Math.round(durationMs)));
+      if (!Number.isFinite(durationBars) && bpmA > 0) {
+        overlap.durationBars = Math.max(1, Math.round(overlap.durationMs / (4 * (60000 / bpmA))));
+      }
+    }
+
+    let beatmatchPreference = base.beatmatchPreference ?? 0;
+    if (beatmatch === false) {
+      overlap.isBeatmatched = false;
+      overlap.speedA = 1;
+      overlap.speedB = 1;
+      beatmatchPreference = 1; // BEATMATCH_PREFERENCE_OFF
+    } else if (beatmatch === true) {
+      overlap.isBeatmatched = true;
+      overlap.speedA = 1;
+      if (overlap.bpmA > 0 && overlap.bpmB > 0 && (!overlap.speedB || overlap.speedB === 1)) {
+        const direct = overlap.bpmA / overlap.bpmB;
+        const half = overlap.bpmA / (overlap.bpmB * 2);
+        const dbl = overlap.bpmA / (overlap.bpmB / 2);
+        const bestRatio = [direct, half, dbl].sort((a, b) => Math.abs(1 - a) - Math.abs(1 - b))[0];
+        if (bestRatio >= 0.85 && bestRatio <= 1.15) {
+          overlap.speedB = bestRatio;
+        }
+      }
+      beatmatchPreference = 2; // BEATMATCH_PREFERENCE_ON
+    }
+
+    const basePreset = base.preset || { id: 1, type: 3 };
+    const preset = {
+      ...basePreset,
+      id: Number.isInteger(presetId) ? presetId : basePreset.id,
+      type: basePreset.type ?? 3,
+    };
+    if (Number.isInteger(volumeStyleId)) preset.volumeStyleOverride = { id: volumeStyleId };
+    if (Number.isInteger(eqStyleId)) preset.eqStyleOverride = { id: eqStyleId };
+    if (Number.isInteger(filterFxStyleId)) preset.filterFxStyleOverride = { id: filterFxStyleId };
+    if (Number.isInteger(fxStyleId)) preset.fxStyleOverride = { id: fxStyleId };
+    if (Number.isInteger(loopingStyleId)) preset.loopingStyleOverride = { id: loopingStyleId };
+
+    return {
+      ...base,
+      overlap,
+      preset,
+      isOverlapOverride: true,
+      isPresetIdOverride: true,
+      beatmatchPreference,
+    };
+  }
+
+  async function resolvePlaylistTransitionPair(playlistUri, { itemUid, trackAUri, trackBUri }) {
+    const page = await Spicetify.Platform.PlaylistAPI.getContents(playlistUri, { offset: 0, limit: 500 });
+    const items = page?.items || [];
+    let idx = -1;
+
+    if (itemUid) {
+      idx = items.findIndex((it) => (it?.uid || it?.rowId) === itemUid);
+    }
+    if (idx === -1 && trackAUri && trackBUri) {
+      idx = items.findIndex((it, i) => it?.uri === trackAUri && items[i + 1]?.uri === trackBUri);
+    }
+    if (idx === -1 && trackAUri) {
+      idx = items.findIndex((it) => it?.uri === trackAUri);
+    }
+
+    if (idx === -1) {
+      throw new Error(`Could not find track in playlist ${playlistUri}`);
+    }
+    const itemA = items[idx];
+    const itemB = items[idx + 1];
+    if (!itemB?.uri) {
+      throw new Error('Track A is the last item in the playlist; there is no next track to transition into.');
+    }
+    return {
+      index: idx,
+      trackAUri: itemA.uri,
+      trackAUid: itemA.uid || itemA.rowId,
+      trackAName: itemA.name || null,
+      trackBUri: itemB.uri,
+      trackBUid: itemB.uid || itemB.rowId,
+      trackBName: itemB.name || null,
+    };
+  }
+
+  function easeCurve(t, curve) {
+    const x = Math.max(0, Math.min(1, t));
+    if (curve === 'linear') return x;
+    if (curve === 'exp') return x * x;
+    // Smooth cosine S-curve (DJ crossfader feel)
+    return 0.5 - 0.5 * Math.cos(Math.PI * x);
+  }
+
+  async function runAudioRamp({ durationMs, curve, isCancelled, onStep }) {
+    const stepMs = 35;
+    const steps = Math.max(1, Math.round(durationMs / stepMs));
+    for (let i = 1; i <= steps; i++) {
+      if (isCancelled()) return;
+      const eased = easeCurve(i / steps, curve);
+      try {
+        onStep(eased);
+      } catch {
+        // ignore transient player/EQ error during ramp
+      }
+      if (i < steps) await sleep(stepMs);
+    }
+  }
+
+  async function captureEqSnapshot(eqApi) {
+    const active = eqApi.getActivePreset?.();
+    const gains = {};
+    for (const f of active?.filters || []) {
+      gains[f.key] = f.gain ?? 0;
+    }
+    let enabled = false;
+    try {
+      const val = await eqApi.enabledValue?.getValue?.();
+      enabled = Boolean(val ?? eqApi.enabledValue?.value);
+    } catch {
+      enabled = Boolean(eqApi.enabledValue?.value);
+    }
+    return { enabled, presetKey: active?.key || 'flat', gains };
+  }
+
+  function applyEqSweepStep(eqApi, snapshot, sweep, progress) {
+    const p = Math.max(0, Math.min(1, progress));
+    if (sweep === 'bass_cut') {
+      for (const key of [EQ_BAND_KEYS.hz60, EQ_BAND_KEYS.hz150]) {
+        const base = snapshot.gains[key] ?? 0;
+        eqApi.setFilterGain(key, Number((base + (-12 - base) * p).toFixed(1)));
+      }
+    } else if (sweep === 'low_pass') {
+      for (const key of [EQ_BAND_KEYS.hz15000, EQ_BAND_KEYS.hz2400]) {
+        const base = snapshot.gains[key] ?? 0;
+        eqApi.setFilterGain(key, Number((base + (-12 - base) * p).toFixed(1)));
+      }
+    } else if (sweep === 'high_pass') {
+      for (const key of [EQ_BAND_KEYS.hz60, EQ_BAND_KEYS.hz150, EQ_BAND_KEYS.hz400]) {
+        const base = snapshot.gains[key] ?? 0;
+        eqApi.setFilterGain(key, Number((base + (-12 - base) * p).toFixed(1)));
+      }
+    }
+  }
+
+  function restoreEqSnapshot(eqApi, snapshot) {
+    try {
+      for (const [key, gain] of Object.entries(snapshot.gains || {})) {
+        eqApi.setFilterGain(key, gain);
+      }
+      if (!snapshot.enabled) {
+        eqApi.setEnabledState?.(false);
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  function buildEqBandTargets(eqBands) {
+    const out = {};
+    for (const [alias, key] of Object.entries(EQ_BAND_KEYS)) {
+      if (typeof eqBands[alias] === 'number' && Number.isFinite(eqBands[alias])) {
+        out[key] = Math.max(-12, Math.min(12, Number(eqBands[alias].toFixed(1))));
+      }
+    }
+    return out;
+  }
 
   // =========================================================
   // WebSocket Bridge Client with Auto-Reconnect + State Bus
