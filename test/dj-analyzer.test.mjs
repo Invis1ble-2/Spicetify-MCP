@@ -9,17 +9,22 @@ import {
   compileCustomCurves,
   computeBpmCompatibility,
   computeHarmonicCompatibility,
+  decodeCommonTransitionPointsProto,
+  decodeVocalActivityProto,
   DJ_EQ_STYLES,
   DJ_FILTER_FX_STYLES,
+  DJ_JOGWHEEL_STYLES,
   DJ_LOOPING_STYLES,
   DJ_PRESETS,
   DJ_VOLUME_STYLES,
   evaluateSpotifyCurve,
   getCompatibleCamelotKeys,
+  getVocalActivityInRange,
   pitchClassModeToCamelot,
   resolveStyleId,
   snapMsToBeatGrid,
 } from '../server/dj-analyzer.mjs';
+import { loadGraphQLHashes } from '../server/hash-loader.mjs';
 import { renderTrackWaveformPng, renderTransitionWaveformPng } from '../server/waveform-renderer.mjs';
 
 function makeSyntheticTrack(uri, name, { bpm = 128, camelot = '7A', sharedWord = 'midnight', highLows = true } = {}) {
@@ -207,4 +212,64 @@ test('custom curve builder, zero-hole templates, and PNG 3-band waveform rendere
   assert.deepEqual([...pngBuffer.subarray(0, 8)], [137, 80, 78, 71, 13, 10, 26, 10]);
   assert.equal(diagnostics.drumHolePercent, 0); // zero drum hole with hard_drum_swap!
   assert.ok(diagnostics.warnings?.some((w) => w.includes('500ms pre-roll')));
+});
+
+test('DJ jogwheel styles, 218 VocalActivity & 247 TransitionPoints protobuf decoders, and hash-loader work', () => {
+  assert.equal(resolveStyleId(DJ_JOGWHEEL_STYLES, 'Spinback2Beat'), 2);
+  assert.equal(resolveStyleId(DJ_JOGWHEEL_STYLES, 'backspin'), 2);
+  assert.equal(resolveStyleId(DJ_JOGWHEEL_STYLES, 'vinyl_brake'), 6);
+  assert.equal(resolveStyleId(DJ_JOGWHEEL_STYLES, 'slow_brake'), 7);
+
+  // Real Spotify 1.3.9 wire format for MetadataExtension 218 (sampleRate=22050, version=1, hopSize=315, 6 frames)
+  const vocalBytes = Uint8Array.from([13, 0, 68, 172, 70, 16, 1, 32, 187, 2, 42, 6, 10, 90, 95, 80, 5, 0]);
+  const va = decodeVocalActivityProto(Buffer.from(vocalBytes).toString('base64'));
+  assert.equal(va.sampleRate, 22050);
+  assert.equal(va.hopSize, 315);
+  assert.equal(va.frameCount, 6);
+  assert.ok(Math.abs(va.frameMs - 14.2857) < 0.01);
+  const midRange = getVocalActivityInRange(va, 15, 55);
+  assert.ok(midRange.avg >= 80 && midRange.activeRatio >= 0.9);
+
+  // Real Spotify 1.3.9 wire format for MetadataExtension 247 (type=1 out, ms=121886, score~0.00549)
+  const tpBytes = Uint8Array.from([10, 15, 8, 1, 16, 158, 184, 7, 25, 23, 104, 129, 22, 104, 129, 118, 63]);
+  const pts = decodeCommonTransitionPointsProto(Buffer.from(tpBytes).toString('base64'));
+  assert.equal(pts.length, 1);
+  assert.equal(pts[0].type, 'out');
+  assert.equal(pts[0].ms, 121886);
+  assert.ok(pts[0].score > 0.005 && pts[0].score < 0.006);
+
+  // Verify un-lyriced acoustic vocal clash fallback in waveform renderer
+  const rawA = makeSyntheticTrack('spotify:track:aaa', 'Track A', { bpm: 128, camelot: '7A' });
+  const rawB = makeSyntheticTrack('spotify:track:bbb', 'Track B', { bpm: 128, camelot: '8A' });
+  rawA.lyrics = null;
+  rawB.lyrics = null;
+  // Build 2000 active frames (value=90) at 14.2857ms = ~28.5s
+  const bigFrames = new Uint8Array(2000).fill(90);
+  const header = Uint8Array.from([13, 0, 68, 172, 70, 16, 1, 32, 187, 2, 42, 0xd0, 0x0f]); // len=2000 (0xd0 0x0f)
+  const fullVocalBuf = Buffer.concat([Buffer.from(header), Buffer.from(bigFrames)]);
+  rawA.vocalActivity = fullVocalBuf.toString('base64');
+  rawB.vocalActivity = fullVocalBuf.toString('base64');
+
+  const { diagnostics } = renderTransitionWaveformPng(
+    rawA,
+    rawB,
+    buildTrackDjBrief(rawA),
+    buildTrackDjBrief(rawB),
+    {
+      overlap: { startAMs: 7500, startBMs: 1875, durationMs: 7500, durationBars: 4, speedB: 1 },
+      preset: { id: 1, filterFxStyleOverride: { id: 0 } },
+    }
+  );
+  assert.equal(diagnostics.vocalClashPercent, 100);
+  assert.equal(diagnostics.warnings, undefined); // startBMs=1875 >= 500 -> no pre-roll warning!
+
+  // Verify hash-loader extracts all v0.3 GraphQL queries if Spotify XPUI exists locally
+  const hashes = loadGraphQLHashes();
+  if (Object.keys(hashes).length > 0) {
+    assert.ok(hashes.searchDesktop?.sha256Hash);
+    assert.ok(hashes.getTrack?.sha256Hash);
+    assert.ok(hashes.getAlbum?.sha256Hash);
+    assert.ok(hashes.queryTrackCreditsGroupedModal?.sha256Hash);
+    assert.ok(hashes.userTopContent?.sha256Hash);
+  }
 });

@@ -19,15 +19,17 @@ For full 7-channel custom curve recipes, Spotify curve value semantics, Camelot 
 
 1. **Verify Spotify audio settings** with `dj_audio_console(action="get")`.
    - Before playing a Mixed Playlist, ensure **global `automix: false`** and **`crossfade: false`** (`dj_audio_console(action="set", automix=false, crossfade=false)`). Global Automix / Crossfade can race with Mixed Playlist transitions and drop Track A prematurely.
+   - Optional: enable **`privateSession: true`** during multi-track transition auditions so test plays don't pollute the user's listening stats/Wrapped, and restore `privateSession: false` afterward.
    - Ensure **`shuffle: false`** via `playback_control(action="set_shuffle", value=false)` so tracks play in exact mixed order.
-2. **Confirm `spicetify-mcp` DJ tools are loaded** (`get_track_dj_brief`, `analyze_dj_transition`, `render_dj_waveform`, `preview_dj_transition`, `set_playlist_mix`, `batch_analyze_playlist_dj`, `dj_live_switch`, `dj_audio_console`).
+2. **Confirm `spicetify-mcp` DJ tools are loaded** (`get_track_dj_brief`, `analyze_dj_transition`, `render_dj_waveform`, `preview_dj_transition`, `set_playlist_mix`, `batch_analyze_playlist_dj`, `dj_live_switch`, `dj_audio_console`, plus v0.3 crate-digging & sorting tools `get_recommendations`, `get_music_info`, `get_user_taste`, `edit_playlist`).
 
 ---
 
 ## Core 6-Step Visual AI DJ Workflow
 
 ### Step 1: Curate & Order the Setlist Arc
-- Use `batch_analyze_playlist_dj` (supports `"liked"` or any `spotify:playlist:...`) and/or `search` to collect BPM, Camelot key, and `mixable` status.
+- Use `batch_analyze_playlist_dj` (supports `"liked"` or any `spotify:playlist:...`), `get_recommendations` (`playlist`, `track_radio`, `similar_tracks`, `artist_related`), `get_music_info` (producer credits for "same-producer" sets), `get_user_taste`, and/or `search` to collect BPM, Camelot key, and `mixable` status.
+- To sort an **existing** playlist in place by BPM/Camelot without recreating it, call `edit_playlist(action="reorder", playlistUri=..., orderedUids=[...])`.
 - **Tempo Law (Strict)**: Keep adjacent track BPM delta within **`±3%`** (`speedB ∈ [0.97, 1.03]`) — or exact half-time / double-time — to avoid metallic time-stretch artifacts.
 - **Harmonic Law**: Prefer exact Camelot (`7A → 7A`), ±1 fifth/fourth (`7A → 8A / 6A`), or relative major/minor (`7A → 7B`). If keys clash (`score < 0.55`), plan a **drum-break switch** or **clean cut + echo** instead of a long melodic blend.
 - **Energy Arc**: Build a coherent BPM/energy trajectory (e.g., Warm-up → Groove → Peak → After-hours) and verify every track has `mixable: true`.
@@ -39,8 +41,8 @@ For full 7-channel custom curve recipes, Spotify curve value semantics, Camelot 
      - **Blue** = lows / kick transients (`lows`)
      - **Orange** = mids / synths / vocals (`mids`)
      - **White** = highs / hi-hats (`highs`)
-     - **Green top strip** = synced lyric vocal presence
-  - Locate Track A's **drum cliff** (the exact downbeat where Track A's blue kicks end or break down) and Track B's **kick drop** (the exact downbeat where Track B's main bass/kick slams in), plus where Track B's first vocal enters.
+     - **Green top strip** = synced lyric vocal presence (**Teal strip** = Spotify acoustic `218` vocal activity fallback on un-lyriced electronic/club tracks!)
+  - Also check `cuePoints.spotifyCommonTransitionPoints` (from `MetadataExtensions 247`) alongside the visual waveform to pinpoint Track A's **drum cliff** and Track B's **kick drop**.
 
 ### Step 3: Lock Beat-Aligned, Pre-Roll-Safe Cue Points
 - **Cliff-Edge Collision (Preferred Club Technique)**:
@@ -59,7 +61,7 @@ Choose the matching mixing archetype (full JSON recipes in [references/mixing-co
 | **Club / Electronic Cliff-Edge Drop** (compatible key, full kick A → drop B) | Custom 7-channel Cliff Swap (`preset="SimpleFade"`, `filterFxStyle="None"`, `tailFxStyle="EchoHalfOutEnd"` if adding echo). Hold Volume A at `1.0` until `swapAt - 0.02`, execute EQ-low step swap at `swapAt`, gently duck mids before swap and clear Track A mids after swap. |
 | **Fast Club Bass Switch** (standard template) | `curveTemplate="hard_drum_swap"` (or `"hard_drum_swap_end"`), `swapAt=<0.05..0.98>`, `preset="SimpleFade"`, `filterFxStyle="None"`. |
 | **Drumless Outro A → Full Kick B** | `curveTemplate="instant_low_takeover"` so Track B's kick is **100% intact from beat 1** (zero hollow fade-in). |
-| **Key Clash / Genre Jump / Wordplay Cut** | `curveTemplate="clean_cut_echo"` (`tailFxStyle="EchoHalfCutEnd"`) or custom clean cut on the shared-word downbeat; optionally add `loopingStyle="HalvingEnd"` on Track A for a 4→2→1→½-beat riser into the drop. |
+| **Key Clash / Genre Jump / Wordplay Cut** | `curveTemplate="clean_cut_echo"` (`tailFxStyle="EchoHalfCutEnd"`) or custom clean cut on the shared-word downbeat; optionally add `loopingStyle="HalvingEnd"` (4→2→1→½ beat roll) or CDJ **`jogwheelStyle`** (`"Spinback1Beat"`, `"Spinback2Beat"`, `"VinylStop1BeatEnd"`, `"VinylStop4Beat"`) for dramatic backspin / vinyl-brake switches. |
 
 **Mandatory Curve Hygiene Rules**:
 - Always pass **`preset="SimpleFade"`** and **`filterFxStyle="None"`** when using custom Volume/EQ curves without a filter sweep — otherwise Spotify's auto-selected preset (e.g. `FilterFadeIn`) leaks a high-pass/low-pass sweep on top of your mix.

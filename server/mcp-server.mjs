@@ -10,6 +10,7 @@ import {
   compileCustomCurves,
   DJ_EQ_STYLES,
   DJ_FILTER_FX_STYLES,
+  DJ_JOGWHEEL_STYLES,
   DJ_LOOPING_STYLES,
   DJ_PRESETS,
   DJ_TAIL_FX_STYLES,
@@ -48,12 +49,16 @@ function errResult(err) {
 export function createSpicetifyMcpServer(bridge) {
   const server = new McpServer({
     name: 'spicetify-mcp',
-    version: '0.2.1',
+    version: '0.3.0',
   });
 
   const invoke = async (method, params = {}, timeoutMs) => {
     try {
-      const result = await bridge.call(method, params, timeoutMs);
+      const payload =
+        params && typeof params === 'object' && Object.keys(bridge.graphqlHashes || {}).length > 0
+          ? { ...params, _graphqlHashes: bridge.graphqlHashes }
+          : params;
+      const result = await bridge.call(method, payload, timeoutMs);
       return okResult(result);
     } catch (err) {
       return errResult(err);
@@ -180,7 +185,7 @@ export function createSpicetifyMcpServer(bridge) {
 
   server.tool(
     'playback_control',
-    'Control Spotify desktop playback: play, pause, toggle_play, next, previous, seek, set_volume, set_mute, set_shuffle, set_repeat, or toggle_like.',
+    'Control Spotify desktop playback: play, pause, toggle_play, next, previous, seek, set_volume, set_mute, set_shuffle, set_repeat, toggle_like, set_sleep_timer, or set_speed.',
     {
       action: z
         .enum([
@@ -195,6 +200,8 @@ export function createSpicetifyMcpServer(bridge) {
           'set_shuffle',
           'set_repeat',
           'toggle_like',
+          'set_sleep_timer',
+          'set_speed',
         ])
         .describe('Playback action to perform.'),
       positionMs: z
@@ -221,6 +228,16 @@ export function createSpicetifyMcpServer(bridge) {
         .enum(['off', 'context', 'track'])
         .optional()
         .describe('Repeat mode (required when action="set_repeat").'),
+      sleepTimer: z
+        .union([z.enum(['off', 'end_of_track']), z.number().int()])
+        .optional()
+        .describe('Sleep timer target for action="set_sleep_timer": "off", "end_of_track", or minutes (5, 10, 15, 30, 45, 60).'),
+      speed: z
+        .number()
+        .min(0.5)
+        .max(3.5)
+        .optional()
+        .describe('Playback speed multiplier 0.5..3.5 in 0.05 increments (required when action="set_speed").'),
     },
     async (params) => invoke('playback_control', params)
   );
@@ -394,6 +411,9 @@ export function createSpicetifyMcpServer(bridge) {
     }
     if (params.loopingStyle !== undefined) {
       resolved.loopingStyleId = resolveStyleId(DJ_LOOPING_STYLES, params.loopingStyle);
+    }
+    if (params.jogwheelStyle !== undefined) {
+      resolved.jogwheelStyleId = resolveStyleId(DJ_JOGWHEEL_STYLES, params.jogwheelStyle);
     }
 
     // Compile built-in zero-hole curve templates + user customCurves overrides
@@ -609,6 +629,9 @@ export function createSpicetifyMcpServer(bridge) {
       loopingStyle: styleValueSchema.describe(
         'Optional outgoing loop style (e.g. "OneBeat", "TwoBeat", "FourBeat", "EightBeat", "SixteenBeat", "HalvingEnd").'
       ),
+      jogwheelStyle: styleValueSchema.describe(
+        'Optional CDJ jogwheel turntable FX on outgoing Track A: "Spinback1Beat", "Spinback2Beat", "Spinback4Beat", "VinylStop1BeatEarly", "VinylStop1BeatMid", "VinylStop1BeatEnd", "VinylStop4Beat" (aliases: "spinback", "vinyl_brake").'
+      ),
       curveTemplate: curveTemplateSchema.describe(
         'Zero-hole club automation curve template: "hard_drum_swap" (instant 0ms low-end switch at swapAt), "hard_drum_swap_end" (full-overlap swap right on final beat drop), "instant_low_takeover" (keep Track B drums 100% intact from beat 1), "clean_cut_echo" (echo tail + clean cut).'
       ),
@@ -671,6 +694,9 @@ export function createSpicetifyMcpServer(bridge) {
       filterFxStyle: styleValueSchema.describe('Optional Filter/FX override.'),
       tailFxStyle: styleValueSchema.describe('Optional Echo/Reverb tail override.'),
       loopingStyle: styleValueSchema.describe('Optional looping style (e.g. "FourBeat", "HalvingEnd").'),
+      jogwheelStyle: styleValueSchema.describe(
+        'Optional CDJ jogwheel turntable FX on outgoing Track A: "Spinback1Beat", "Spinback2Beat", "Spinback4Beat", "VinylStop1BeatEarly", "VinylStop1BeatMid", "VinylStop1BeatEnd", "VinylStop4Beat".'
+      ),
       curveTemplate: curveTemplateSchema.describe(
         'Zero-hole club automation curve template ("hard_drum_swap", "hard_drum_swap_end", "instant_low_takeover", "clean_cut_echo").'
       ),
@@ -760,16 +786,39 @@ export function createSpicetifyMcpServer(bridge) {
 
   server.tool(
     'dj_audio_console',
-    'Inspect or control Spotify’s live audio console: global Crossfade (on/off, 0-12000ms), Automix, Gapless playback, and real-time 6-band Equalizer (60Hz, 150Hz, 400Hz, 1000Hz, 2400Hz, 15000Hz from -12 to +12 dB) with optional smooth timed EQ sweeps.',
+    'Inspect or control Spotify’s live audio console: global Crossfade (0-12000ms), Automix, Gapless, real-time 6-band Equalizer (60Hz-15kHz) with smooth sweeps, SingAlong real-time vocal stem removal (enable/disable + vocalVolume 0..1), Private Session (avoid polluting listening history during DJ auditions), audio quality / volume normalization / autoplay, and live codec/bitrate/loudness telemetry.',
     {
       action: z
         .enum(['get', 'set'])
         .default('get')
-        .describe('"get" to inspect current audio & EQ settings, "set" to modify them.'),
+        .describe('"get" to inspect current audio, vocal stem, private session, quality & EQ settings, "set" to modify them.'),
       crossfade: z.boolean().optional().describe('Enable or disable global Spotify crossfade.'),
       crossfadeMs: z.number().int().min(0).max(12000).optional().describe('Global crossfade duration in ms (0..12000).'),
-      automix: z.boolean().optional().describe('Enable or disable Spotify Automix.'),
+      automix: z.boolean().optional().describe('Enable or disable global Spotify Automix (keep false when playing Mixed Playlists).'),
       gapless: z.boolean().optional().describe('Enable or disable gapless playback.'),
+      singAlongEnabled: z
+        .boolean()
+        .optional()
+        .describe('Enable or disable Spotify SingAlong real-time vocal attenuation (Karaoke stem mode).'),
+      vocalVolume: z
+        .number()
+        .min(0)
+        .max(1)
+        .optional()
+        .describe('Real-time vocal stem volume 0.0..1.0 when SingAlong is enabled (0.1=deep vocal cut, 0.25=reduced, 1.0=full vocals).'),
+      privateSession: z
+        .boolean()
+        .optional()
+        .describe('Enable or disable Private Session (Incognito) so DJ test plays do not pollute listening stats/recommendations.'),
+      streamingQuality: z
+        .number()
+        .int()
+        .min(0)
+        .max(5)
+        .optional()
+        .describe('Streaming quality tier (0=auto, 1=low, 2=normal, 3=high, 4=very high, 5=lossless if eligible).'),
+      normalizeVolume: z.boolean().optional().describe('Enable or disable volume normalization.'),
+      autoPlay: z.boolean().optional().describe('Enable or disable autoplay similar songs when music ends.'),
       eqEnabled: z.boolean().optional().describe('Enable or disable the 6-band Equalizer.'),
       eqPreset: z
         .string()
@@ -1048,6 +1097,211 @@ export function createSpicetifyMcpServer(bridge) {
         return errResult(err);
       }
     }
+  );
+
+  // =========================================================
+  // 5. Discovery, Knowledge Graph & Personal Taste (4)
+  // =========================================================
+
+  server.tool(
+    'get_recommendations',
+    'Get zero-rate-limit Spotify recommendations directly from desktop internal APIs (replaces deprecated Web API /recommendations). Modes: "track_radio" (official Spotify Song Radio tracks), "similar_tracks", "similar_albums", "playlist" (recommended next tracks for an existing playlist/DJ set), or "artist_related" (similar artists graph).',
+    {
+      mode: z
+        .enum(['track_radio', 'similar_tracks', 'similar_albums', 'playlist', 'artist_related'])
+        .default('track_radio')
+        .describe('Recommendation mode.'),
+      trackUri: z
+        .string()
+        .optional()
+        .describe('Seed track URI for track_radio / similar_tracks / similar_albums (defaults to currently playing track).'),
+      playlistUri: z
+        .string()
+        .optional()
+        .describe('Seed playlist URI (required when mode="playlist").'),
+      artistUri: z
+        .string()
+        .optional()
+        .describe('Seed artist URI (required when mode="artist_related").'),
+      limit: z.number().int().min(1).max(50).default(20).describe('Maximum items to return (default 20, max 50).'),
+      skipUris: z
+        .array(z.string())
+        .max(100)
+        .optional()
+        .describe('Optional track URIs/IDs to exclude when mode="playlist".'),
+    },
+    async (params) => invoke('get_recommendations', params, 25000)
+  );
+
+  server.tool(
+    'get_music_info',
+    'Deep entity metadata reader via Spotify internal GraphQL: inspect a "track" (playcount, full songwriter/producer/mixer credits, album/release info), an "artist" (bio stats, monthly listeners, top tracks, albums, singles, related artists, optional full discography), or an "album" (complete tracklist, playcounts, label, release date).',
+    {
+      type: z
+        .enum(['track', 'artist', 'album'])
+        .default('track')
+        .describe('Entity type to inspect.'),
+      uri: z
+        .string()
+        .optional()
+        .describe('Spotify URI ("spotify:track:...", "spotify:artist:...", or "spotify:album:..."). Omit on type="track" for currently playing track.'),
+      includeDiscography: z
+        .boolean()
+        .default(false)
+        .describe('When type="artist", also fetch full chronologically sorted discography.'),
+      limit: z.number().int().min(1).max(100).default(30).describe('Max tracks/releases for album or discography pagination.'),
+      offset: z.number().int().min(0).default(0).describe('Pagination offset.'),
+    },
+    async (params) => invoke('get_music_info', params, 25000)
+  );
+
+  server.tool(
+    'get_user_taste',
+    'Inspect the user’s personal Spotify taste profile and listening activity: "top_content" (Top Artists & Top Tracks over short/medium/long term), "recent_history" (recently played tracks & contexts), "whats_new" (latest releases from followed artists), or "friend_activity" (Buddy Feed).',
+    {
+      mode: z
+        .enum(['top_content', 'recent_history', 'whats_new', 'friend_activity'])
+        .default('top_content')
+        .describe('Which taste/activity feed to read.'),
+      timeRange: z
+        .enum(['short_term', 'medium_term', 'long_term'])
+        .default('short_term')
+        .describe('Time horizon when mode="top_content" (default "short_term").'),
+      limit: z.number().int().min(1).max(50).default(20).describe('Maximum entries to return (default 20, max 50).'),
+    },
+    async (params) => invoke('get_user_taste', params, 25000)
+  );
+
+  server.tool(
+    'prompted_playlist',
+    'Interact with Spotify’s native AI Prompted Playlists engine (PromptedPlaylistsAPI): fetch official prompt suggestions, generate a new AI playlist from a natural-language prompt, edit an existing prompted playlist’s prompt, or refresh its tracks.',
+    {
+      action: z
+        .enum(['suggestions', 'create', 'edit', 'refresh'])
+        .default('suggestions')
+        .describe('Prompted playlist action.'),
+      prompt: z.string().min(1).optional().describe('Natural-language prompt (required for action="create" or "edit").'),
+      playlistUri: z.string().optional().describe('Existing prompted playlist URI (required for action="edit" or "refresh").'),
+      isPrivate: z.boolean().default(false).describe('Create as private playlist (for action="create").'),
+      refreshMetadata: z.boolean().default(false).describe('Refresh playlist metadata on creation.'),
+      clonedFromPlaylistUri: z.string().optional().describe('Optional source playlist URI to clone/adapt from.'),
+    },
+    async (params) => invoke('prompted_playlist', params, 35000)
+  );
+
+  // =========================================================
+  // 6. Pro Queue, Playlist Editing & Library Power Tools (3)
+  // =========================================================
+
+  server.tool(
+    'manage_queue',
+    'Full queue control beyond simple append: "play_next" (insert right after current track), "insert" (place before/after a target queue entry), "remove" (delete specific queue entries), "reorder" (move queue items before/after a target), or "clear" (wipe all manually queued tracks).',
+    {
+      action: z
+        .enum(['play_next', 'insert', 'remove', 'reorder', 'clear'])
+        .describe('Queue operation.'),
+      uris: z
+        .array(z.string().min(1))
+        .max(50)
+        .optional()
+        .describe('Track/episode URIs (for play_next, insert, or remove).'),
+      items: z
+        .array(z.object({ uri: z.string().min(1), uid: z.string().optional() }))
+        .max(50)
+        .optional()
+        .describe('Exact queue items with uri and optional uid from get_queue (for remove or reorder).'),
+      target: z
+        .object({ uri: z.string().min(1), uid: z.string().optional() })
+        .optional()
+        .describe('Anchor queue item (for insert or reorder).'),
+      position: z
+        .enum(['before', 'after'])
+        .default('after')
+        .describe('Insert/move relative to target ("before" or "after", default "after").'),
+    },
+    async (params) => invoke('manage_queue', params, 20000)
+  );
+
+  server.tool(
+    'edit_playlist',
+    'Edit existing Spotify playlists and library folders in place: "reorder" tracks (partial move via uids OR full in-place BPM/Camelot sort via orderedUids without recreating the playlist!), "update_details" (rename / edit description), "pin"/"unpin" in Your Library, or "create_folder"/"rename_folder"/"move_to_folder".',
+    {
+      action: z
+        .enum(['reorder', 'update_details', 'pin', 'unpin', 'create_folder', 'rename_folder', 'move_to_folder'])
+        .describe('Playlist/folder editing action.'),
+      playlistUri: z.string().optional().describe('Target playlist URI.'),
+      name: z.string().min(1).max(200).optional().describe('New playlist name (for update_details).'),
+      description: z.string().max(500).optional().describe('New playlist description (for update_details; empty string clears).'),
+      uids: z.array(z.string().min(1)).max(200).optional().describe('Track row UIDs to move (partial reorder).'),
+      orderedUids: z
+        .array(z.string().min(1))
+        .max(500)
+        .optional()
+        .describe('Complete desired track UID order for full in-place playlist reordering (e.g. sorted by BPM/Camelot).'),
+      targetUid: z
+        .string()
+        .optional()
+        .describe('Anchor row UID (or "start" / "end") when moving partial uids.'),
+      position: z.enum(['before', 'after']).default('before').describe('Placement relative to targetUid (default "before").'),
+      folderName: z.string().min(1).max(200).optional().describe('Folder name (for create_folder / rename_folder).'),
+      folderUri: z.string().optional().describe('Existing folder URI (for rename_folder / move_to_folder).'),
+      targetFolderUri: z.string().optional().describe('Destination folder URI (omit for root level).'),
+    },
+    async (params) => invoke('edit_playlist', params, 30000)
+  );
+
+  server.tool(
+    'manage_library',
+    'Inspect and manage the user’s Spotify Library & Local Files: "list" saved albums/artists/playlists or imported local MP3/FLAC files (source="local_files"), "save"/"remove"/"contains" for albums/tracks, and "follow"/"unfollow"/"is_following" for artists/users.',
+    {
+      action: z
+        .enum(['list', 'save', 'remove', 'contains', 'follow', 'unfollow', 'is_following'])
+        .default('list')
+        .describe('Library action.'),
+      source: z
+        .enum(['albums', 'artists', 'playlists', 'all', 'local_files'])
+        .default('albums')
+        .describe('Collection source when action="list" (default "albums").'),
+      uris: z
+        .array(z.string().min(1))
+        .max(100)
+        .optional()
+        .describe('Entity URIs (required for save/remove/contains/follow/unfollow/is_following).'),
+      offset: z.number().int().min(0).default(0).describe('Pagination offset for action="list".'),
+      limit: z.number().int().min(1).max(100).default(30).describe('Maximum entries to return for action="list".'),
+    },
+    async (params) => invoke('manage_library', params, 25000)
+  );
+
+  // =========================================================
+  // 7. Multi-Device Connect, Audio Output Hardware & Spotify Jam (1)
+  // =========================================================
+
+  server.tool(
+    'manage_devices_and_jam',
+    'Control Spotify Connect multi-device playback, Windows/local audio output hardware & WASAPI Exclusive Mode, and Spotify Jam collaborative listening sessions. Actions: "list_devices", "transfer_playback", "pull_to_local", "list_audio_outputs", "set_audio_output", "set_exclusive_mode", "jam_status", "jam_create", "jam_invite_link", "jam_leave", "jam_end".',
+    {
+      action: z
+        .enum([
+          'list_devices',
+          'transfer_playback',
+          'pull_to_local',
+          'list_audio_outputs',
+          'set_audio_output',
+          'set_exclusive_mode',
+          'jam_status',
+          'jam_create',
+          'jam_invite_link',
+          'jam_leave',
+          'jam_end',
+        ])
+        .default('list_devices')
+        .describe('Device / audio output / Jam action.'),
+      deviceId: z.string().optional().describe('Target Spotify Connect device ID from list_devices (for transfer_playback).'),
+      audioDeviceId: z.string().optional().describe('Target local audio output ID from list_audio_outputs (for set_audio_output).'),
+      exclusiveMode: z.boolean().optional().describe('Enable/disable WASAPI Exclusive Mode (for set_exclusive_mode).'),
+    },
+    async (params) => invoke('manage_devices_and_jam', params, 20000)
   );
 
   return server;

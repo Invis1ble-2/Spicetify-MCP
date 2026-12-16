@@ -128,6 +128,8 @@ If you intentionally want a tension sweep on Track B *before* a cliff drop:
 - **Filter FX (`filterFxStyle`)**: `None`, `FilterIn`, `FilterOut`, `FilterInFilterOut`, `LowPassFilterIn`, `LowPassFilterOut`, `LowPassFilterInLowPassFilterOut`, `FilterInLowPassFilterOut`, `LowPassFilterInFilterOut`, `HighPassFilterHalfOut`, `Echo`, `Reverb`, `Riser`, `ReverbRiser`, `NoiseOutEnd`.
 - **Tail FX (`tailFxStyle`)**: `None`, `ReverbOutCentre`, `ReverbCutEnd`, `ReverbOutEnd`, `EchoHalfCutEnd`, `EchoHalfOutEnd`, `Echo3QCutEnd`, `Echo3QOutEnd`, `DelayHalfCutEnd`, `Delay3QCutEnd`, `Echo1CutEnd`, `Echo1OutEnd`.
 - **Looping (`loopingStyle`)**: `None`, `OneBeat`, `TwoBeat`, `FourBeat`, `EightBeat`, `SixteenBeat`, `HalvingEnd`.
+- **CDJ Jogwheel FX (`jogwheelStyle`)**: `None`, `Spinback1Beat`, `Spinback2Beat` (alias `spinback`/`backspin`), `Spinback4Beat`, `VinylStop1BeatEarly`, `VinylStop1BeatMid`, `VinylStop1BeatEnd` (alias `vinyl_brake`), `VinylStop4Beat` (alias `slow_brake`).
+- **Live Vocal Stem (`dj_audio_console`)**: `singAlongEnabled: true/false`, `vocalVolume: 0.0..1.0` (`0.1` deep vocal cut, `0.25` reduced, `1.0` full vocal).
 - **Zero-Hole Curve Templates (`curveTemplate`)**: `hard_drum_swap`, `hard_drum_swap_end`, `instant_low_takeover`, `clean_cut_echo`.
 
 ---

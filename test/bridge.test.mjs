@@ -150,7 +150,7 @@ test('Bridge strict mode (requireWsToken) rejects Spotify origin without token',
   }
 });
 
-test('MCP Server exposes all 20 tools + 1 resource and handles calls cleanly', async () => {
+test('MCP Server exposes all 28 tools + 1 resource and handles calls cleanly', async () => {
   const token = 'mcp-test-token-1234567890';
   const bridge = new SpicetifyBridge({ port: 0, token, graphqlHashes: {} });
   const status = await bridge.start();
@@ -189,15 +189,23 @@ test('MCP Server exposes all 20 tools + 1 resource and handles calls cleanly', a
       'create_playlist',
       'dj_audio_console',
       'dj_live_switch',
+      'edit_playlist',
+      'get_music_info',
       'get_now_playing',
       'get_playlist_tracks',
       'get_queue',
+      'get_recommendations',
       'get_track_dj_brief',
+      'get_user_taste',
       'list_playlists_tree',
+      'manage_devices_and_jam',
+      'manage_library',
+      'manage_queue',
       'navigate_to',
       'play_uri',
       'playback_control',
       'preview_dj_transition',
+      'prompted_playlist',
       'remove_tracks_from_playlist',
       'render_dj_waveform',
       'search',

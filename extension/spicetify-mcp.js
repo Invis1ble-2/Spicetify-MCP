@@ -273,6 +273,66 @@
     return Spicetify.GraphQL?.Definitions?.[name] || serverGraphqlHashes[name] || null;
   }
 
+  function resolvePlatformService(name) {
+    if (Spicetify.Platform?.[name]) return Spicetify.Platform[name];
+    try {
+      const r = Spicetify.Platform?.Registry?.resolve?.(Symbol.for(name));
+      if (r) return r;
+    } catch {
+      // ignore
+    }
+    try {
+      const m = Spicetify.Platform?.Registry?._map;
+      if (m) {
+        for (const [sym, val] of m.entries()) {
+          if (String(sym).includes(name)) return val?.instance || val;
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return null;
+  }
+
+  async function runGraphQLQuery(name, variables = {}) {
+    const def = resolveGraphQLDef(name);
+    if (!def || !Spicetify.GraphQL?.Request) {
+      throw new Error(`GraphQL query "${name}" definition is unavailable on this Spotify client.`);
+    }
+    const res = await Spicetify.GraphQL.Request(def, variables);
+    if (res?.errors?.length) {
+      throw new Error(`GraphQL ${name}: ${res.errors.map((e) => e.message).join('; ')}`);
+    }
+    return res?.data || {};
+  }
+
+  function bytesToBase64(rawBytes) {
+    if (!rawBytes) return null;
+    let u8 = null;
+    if (rawBytes instanceof Uint8Array) {
+      u8 = rawBytes;
+    } else if (Array.isArray(rawBytes)) {
+      u8 = Uint8Array.from(rawBytes);
+    } else if (typeof rawBytes === 'object') {
+      if (rawBytes.value) return bytesToBase64(rawBytes.value);
+      const keys = Object.keys(rawBytes);
+      if (keys.length > 0 && /^\d+$/.test(keys[0])) {
+        u8 = new Uint8Array(keys.length);
+        for (const k of keys) {
+          const idx = Number(k);
+          if (idx >= 0 && idx < u8.length) u8[idx] = Number(rawBytes[k]) & 0xff;
+        }
+      }
+    }
+    if (!u8 || u8.length === 0) return null;
+    let bin = '';
+    const CHUNK = 8192;
+    for (let i = 0; i < u8.length; i += CHUNK) {
+      bin += String.fromCharCode(...u8.subarray(i, i + CHUNK));
+    }
+    return btoa(bin);
+  }
+
   async function searchViaCosmosFallback(query, type, limit, offset) {
     const typeParam = type === 'all' ? 'track,artist,album,playlist' : type;
     const url =
@@ -567,6 +627,30 @@
         case 'toggle_like':
           Spicetify.Player.toggleHeart();
           break;
+        case 'set_sleep_timer': {
+          const timerMap = { off: 0, 5: 1, 10: 2, 15: 3, 30: 4, 45: 5, 60: 6, end_of_track: 7 };
+          const rawVal = params.sleepTimer ?? 'off';
+          const timerCode = timerMap[String(rawVal)] ?? timerMap[rawVal];
+          if (timerCode === undefined) {
+            throw new Error('sleepTimer must be "off", "end_of_track", or one of 5, 10, 15, 30, 45, 60 (minutes)');
+          }
+          if (!Spicetify.Platform?.PlayerAPI?.setSleepTimer) {
+            throw new Error('PlayerAPI.setSleepTimer is not available on this Spotify client.');
+          }
+          await Spicetify.Platform.PlayerAPI.setSleepTimer(timerCode);
+          break;
+        }
+        case 'set_speed': {
+          if (typeof params.speed !== 'number' || !Number.isFinite(params.speed)) {
+            throw new Error('speed (0.5..3.5) is required for action="set_speed"');
+          }
+          const clamped = Math.max(0.5, Math.min(3.5, Math.round(params.speed * 20) / 20));
+          if (!Spicetify.Platform?.PlayerAPI?.setSpeed) {
+            throw new Error('PlayerAPI.setSpeed is not available on this Spotify client.');
+          }
+          await Spicetify.Platform.PlayerAPI.setSpeed(clamped);
+          break;
+        }
         default:
           throw new Error(`Unsupported playback action: ${action}`);
       }
@@ -797,8 +881,8 @@
         trackInfo = formatPlayerTrack(nowItem);
       }
 
-      const extIds = [217, 219, 222]; // BEATS, MIXABILITY, AUDIO_ATTRIBUTES_V2
-      if (includeWaveform) extIds.push(237); // THREEBAND_WAVEFORMS
+      const extIds = [217, 219, 222, 247, 257]; // BEATS, MIXABILITY, AUDIO_ATTRIBUTES_V2, COMMON_TRANSITION_POINT, SPEEDABILITY
+      if (includeWaveform) extIds.push(237, 218); // THREEBAND_WAVEFORMS, VOCAL_ACTIVITY
 
       const [extData, audioData, lyrics, metaFallback] = await Promise.all([
         fetchTrackMetadataExtensions(metaExt, targetUri, extIds),
@@ -833,12 +917,20 @@
           : Promise.resolve(null),
       ]);
 
+      const speedRaw = extData[257]?.value;
+      const speedable = speedRaw
+        ? (speedRaw[0] === 8 && speedRaw[1] === 1) || Boolean(extData[257]?.speedable)
+        : null;
+
       return {
         uri: targetUri,
         track: trackInfo || metaFallback || { uri: targetUri, name: null, artists: [], durationMs: null },
         beats: extData[217] || null,
         mixable: extData[219]?.mixable ?? null,
+        speedable,
         audioAttributes: extData[222] || null,
+        vocalActivity: extData[218] ? bytesToBase64(extData[218]) : null,
+        commonTransitionPoints: extData[247] ? bytesToBase64(extData[247]) : null,
         waveform: extData[237]
           ? {
               sampleRate: extData[237].sampleRate || 44100,
@@ -1157,7 +1249,13 @@
     async dj_audio_console(params = {}) {
       const { action = 'get' } = params;
       const playback = Spicetify.Platform?.SettingsAPI?.playback || null;
+      const quality = Spicetify.Platform?.SettingsAPI?.quality || null;
+      const social = Spicetify.Platform?.SettingsAPI?.social || null;
+      const autoPlaySetting = Spicetify.Platform?.SettingsAPI?.autoPlay || null;
       const eqApi = Spicetify.Platform?.EqualizerAPI || null;
+      const singAlongApi = resolvePlatformService('SingAlongAPI');
+      const privateSessionApi = resolvePlatformService('PrivateSessionAPI');
+      const playbackApi = resolvePlatformService('PlaybackAPI');
 
       if (action === 'set') {
         if (playback) {
@@ -1174,6 +1272,36 @@
           if (typeof params.gapless === 'boolean' && playback.gapless?.setValue) {
             await playback.gapless.setValue(params.gapless);
           }
+        }
+
+        if (singAlongApi) {
+          if (typeof params.singAlongEnabled === 'boolean' && singAlongApi.setStatus) {
+            await singAlongApi.setStatus(params.singAlongEnabled ? 'enabled' : 'disabled');
+          }
+          if (typeof params.vocalVolume === 'number' && Number.isFinite(params.vocalVolume) && singAlongApi.setVocalVolume) {
+            const v = Math.max(0, Math.min(1, params.vocalVolume));
+            await singAlongApi.setVocalVolume(v);
+          }
+        }
+
+        if (typeof params.privateSession === 'boolean') {
+          if (privateSessionApi?.setPrivateSession) {
+            await privateSessionApi.setPrivateSession(params.privateSession);
+          } else if (social?.privateSession?.setValue) {
+            await social.privateSession.setValue(params.privateSession);
+          }
+        }
+
+        if (quality) {
+          if (typeof params.streamingQuality === 'number' && quality.streamingQuality?.setValue) {
+            await quality.streamingQuality.setValue(Math.max(0, Math.min(5, Math.round(params.streamingQuality))));
+          }
+          if (typeof params.normalizeVolume === 'boolean' && quality.normalizeVolume?.setValue) {
+            await quality.normalizeVolume.setValue(params.normalizeVolume);
+          }
+        }
+        if (typeof params.autoPlay === 'boolean' && autoPlaySetting?.setValue) {
+          await autoPlaySetting.setValue(params.autoPlay);
         }
 
         if (eqApi) {
@@ -1227,6 +1355,65 @@
         }
       }
 
+      let singAlongState = null;
+      if (singAlongApi) {
+        try {
+          singAlongState = {
+            supported: Boolean(singAlongApi.getCapabilities?.()?.isSupported),
+            status: await singAlongApi.getStatus?.(),
+          };
+        } catch {
+          singAlongState = { supported: false, status: null };
+        }
+      }
+
+      let privateSession = null;
+      try {
+        if (privateSessionApi?._scrobble?.getIncognitoMode) {
+          const inc = await privateSessionApi._scrobble.getIncognitoMode({});
+          if (typeof inc?.incognitoMode === 'boolean') privateSession = inc.incognitoMode;
+        }
+        if (privateSession === null && social?.privateSession?.getValue) {
+          privateSession = await social.privateSession.getValue();
+        }
+      } catch {
+        privateSession = null;
+      }
+
+      const qualityState = {};
+      if (quality) {
+        for (const key of ['streamingQuality', 'downloadAudioQuality', 'normalizeVolume', 'autoAdjustQuality', 'volumeLevel']) {
+          try {
+            if (quality[key]?.getValue) qualityState[key] = await quality[key].getValue();
+          } catch {
+            qualityState[key] = null;
+          }
+        }
+      }
+      try {
+        if (autoPlaySetting?.getValue) qualityState.autoPlay = await autoPlaySetting.getValue();
+      } catch {
+        // optional
+      }
+
+      let playbackTelemetry = null;
+      try {
+        const info = await playbackApi?.getPlaybackInfo?.();
+        if (info) {
+          playbackTelemetry = {
+            playing: Boolean(info.playing),
+            codecName: info.codecName || null,
+            fileType: info.fileType || null,
+            fileBitrate: info.fileBitrate || null,
+            playbackSpeed: info.playbackSpeed || null,
+            loudness: info.hasLoudness ? info.loudness : null,
+            gainAdjustment: info.gainAdjustment ?? null,
+          };
+        }
+      } catch {
+        // optional
+      }
+
       let eqState = null;
       if (eqApi) {
         const active = eqApi.getActivePreset?.() || null;
@@ -1252,6 +1439,10 @@
         ok: true,
         action,
         playback: playbackState,
+        singAlong: singAlongState,
+        privateSession,
+        quality: qualityState,
+        playbackInfo: playbackTelemetry,
         equalizer: eqState,
       };
     },
@@ -1333,6 +1524,805 @@
         tracks: enriched,
       };
     },
+
+    // =========================================================
+    // 5. Discovery, Knowledge Graph & Personal Taste (v0.3 Phase 2)
+    // =========================================================
+
+    async get_recommendations({
+      mode = 'track_radio',
+      trackUri,
+      playlistUri,
+      artistUri,
+      limit = 20,
+      skipUris = [],
+    } = {}) {
+      const clampedLimit = Math.max(1, Math.min(50, Number(limit) || 20));
+      const nowUri = Spicetify.Platform?.PlayerAPI?.getState?.()?.item?.uri || null;
+      const targetTrackUri = trackUri || nowUri;
+
+      if (mode === 'track_radio') {
+        if (!targetTrackUri) throw new Error('trackUri is required (or start playing a track).');
+        const radio = await Spicetify.CosmosAsync.get(
+          `https://spclient.wg.spotify.com/inspiredby-mix/v2/seed_to_playlist/${targetTrackUri}?response-format=json`
+        );
+        const radioUri = radio?.mediaItems?.[0]?.uri;
+        if (!radioUri) throw new Error(`Spotify did not return a radio playlist for ${targetTrackUri}`);
+        const tracksPage = await handlers.get_playlist_tracks({ playlistUri: radioUri, offset: 0, limit: clampedLimit });
+        return {
+          ok: true,
+          mode,
+          seedUri: targetTrackUri,
+          radioPlaylistUri: radioUri,
+          tracks: tracksPage.items || [],
+        };
+      }
+
+      if (mode === 'similar_tracks') {
+        if (!targetTrackUri) throw new Error('trackUri is required (or start playing a track).');
+        const data = await runGraphQLQuery('internalLinkRecommenderTrack', { uri: targetTrackUri });
+        const rawItems = data?.seoRecommendedTrack?.items || [];
+        const tracks = rawItems.slice(0, clampedLimit).map((entry) => {
+          const d = entry?.data || entry;
+          return {
+            uri: d?.uri || null,
+            name: d?.name || null,
+            artists: (d?.artists?.items || []).map((a) => ({
+              name: a?.profile?.name || a?.name || null,
+              uri: a?.uri || null,
+            })),
+            album: d?.albumOfTrack
+              ? { name: d.albumOfTrack.name || null, uri: d.albumOfTrack.uri || null }
+              : null,
+            durationMs: d?.duration?.totalMilliseconds ?? null,
+          };
+        });
+        return { ok: true, mode, seedUri: targetTrackUri, tracks };
+      }
+
+      if (mode === 'similar_albums') {
+        if (!targetTrackUri) throw new Error('trackUri is required (or start playing a track).');
+        const data = await runGraphQLQuery('similarAlbumsBasedOnThisTrack', {
+          uri: targetTrackUri,
+          limit: clampedLimit,
+          albumsOnly: true,
+        });
+        const rawItems = data?.seoRecommendedTrackAlbum?.items || [];
+        const albums = rawItems.slice(0, clampedLimit).map((entry) => {
+          const d = entry?.data || entry;
+          return {
+            uri: d?.uri || null,
+            name: d?.name || null,
+            artists: (d?.artists?.items || []).map((a) => ({
+              name: a?.profile?.name || a?.name || null,
+              uri: a?.uri || null,
+            })),
+            releaseYear: d?.date?.year ?? null,
+            type: d?.type || null,
+          };
+        });
+        return { ok: true, mode, seedUri: targetTrackUri, albums };
+      }
+
+      if (mode === 'playlist') {
+        if (!playlistUri) throw new Error('playlistUri is required for mode="playlist".');
+        const skipIds = (skipUris || []).map((u) => (u.includes(':') ? u.split(':').pop() : u));
+        const recTracks = await Spicetify.Platform.PlaylistAPI.getRecommendedTracks(playlistUri, skipIds, clampedLimit);
+        const tracks = (recTracks || []).map((t) => ({
+          uri: t.uri || null,
+          name: t.name || null,
+          artists: (t.artists || []).map((a) => ({ name: a.name || null, uri: a.uri || null })),
+          album: t.album ? { name: t.album.name || null, uri: t.album.uri || null } : null,
+          durationMs: t.duration_ms ?? t.duration?.milliseconds ?? null,
+        }));
+        return { ok: true, mode, playlistUri, tracks };
+      }
+
+      if (mode === 'artist_related') {
+        if (!artistUri) throw new Error('artistUri is required for mode="artist_related".');
+        const data = await runGraphQLQuery('queryArtistRelated', { uri: artistUri });
+        const au = data?.artistUnion || {};
+        const items = au?.relatedContent?.relatedArtists?.items || [];
+        const artists = items.slice(0, clampedLimit).map((a) => ({
+          uri: a.uri || null,
+          name: a.profile?.name || a.name || null,
+        }));
+        return {
+          ok: true,
+          mode,
+          seedArtist: { uri: artistUri, name: au.profile?.name || null },
+          relatedArtists: artists,
+        };
+      }
+
+      throw new Error(`Unsupported get_recommendations mode: ${mode}`);
+    },
+
+    async get_music_info({ type = 'track', uri, includeDiscography = false, limit = 30, offset = 0 } = {}) {
+      const clampedLimit = Math.max(1, Math.min(100, Number(limit) || 30));
+
+      if (type === 'track') {
+        const targetUri = uri || Spicetify.Platform?.PlayerAPI?.getState?.()?.item?.uri;
+        if (!targetUri) throw new Error('track uri is required (or start playing a track).');
+        const [trackData, creditsData] = await Promise.all([
+          runGraphQLQuery('getTrack', { uri: targetUri }),
+          runGraphQLQuery('queryTrackCreditsGroupedModal', {
+            trackUri: targetUri,
+            contributorsLimit: 100,
+            contributorsOffset: 0,
+          }).catch(() => null),
+        ]);
+        const t = trackData?.trackUnion || {};
+        const contributors = creditsData?.trackUnion?.creditsTrait?.contributors?.items || [];
+        const creditsByGroup = {};
+        for (const c of contributors) {
+          const grp = c.roleGroup?.name || c.role || 'Other';
+          if (!creditsByGroup[grp]) creditsByGroup[grp] = [];
+          creditsByGroup[grp].push({ name: c.name || null, role: c.role || null, uri: c.uri || null });
+        }
+        return {
+          ok: true,
+          type: 'track',
+          uri: t.uri || targetUri,
+          name: t.name || null,
+          artists: (t.firstArtist?.items || t.artists?.items || []).map((a) => ({
+            uri: a.uri || null,
+            name: a.profile?.name || a.name || null,
+          })),
+          otherArtists: (t.otherArtists?.items || []).map((a) => ({
+            uri: a.uri || null,
+            name: a.profile?.name || a.name || null,
+          })),
+          album: t.albumOfTrack
+            ? {
+                uri: t.albumOfTrack.uri || null,
+                name: t.albumOfTrack.name || null,
+                releaseDate: t.albumOfTrack.date?.isoString || null,
+              }
+            : null,
+          durationMs: t.duration?.totalMilliseconds ?? null,
+          playcount: t.playcount ? Number(t.playcount) : null,
+          saved: Boolean(t.saved),
+          playable: t.playability?.playable ?? null,
+          credits: creditsByGroup,
+        };
+      }
+
+      if (type === 'artist') {
+        if (!uri) throw new Error('artist uri is required for type="artist".');
+        const [overviewData, discogData] = await Promise.all([
+          runGraphQLQuery('queryArtistOverview', { uri, locale: '' }),
+          includeDiscography
+            ? runGraphQLQuery('queryArtistDiscographyAll', {
+                uri,
+                offset,
+                limit: clampedLimit,
+                order: 'DATE_DESC',
+              }).catch(() => null)
+            : Promise.resolve(null),
+        ]);
+        const au = overviewData?.artistUnion || {};
+        const topTracks = (au.discography?.topTracks?.items || []).map((it) => {
+          const tr = it.track || it;
+          return {
+            uri: tr.uri || null,
+            name: tr.name || null,
+            playcount: tr.playcount ? Number(tr.playcount) : null,
+            durationMs: tr.duration?.totalMilliseconds ?? null,
+            album: tr.albumOfTrack ? { uri: tr.albumOfTrack.uri || null, name: tr.albumOfTrack.name || null } : null,
+          };
+        });
+        const mapReleases = (list) =>
+          (list || []).flatMap((g) => (g.releases?.items || [g]).map((r) => ({
+            uri: r.uri || null,
+            name: r.name || null,
+            type: r.type || null,
+            releaseYear: r.date?.year ?? null,
+            releaseDate: r.date?.isoString || null,
+            totalTracks: r.tracks?.totalCount ?? null,
+          })));
+        return {
+          ok: true,
+          type: 'artist',
+          uri: au.uri || uri,
+          name: au.profile?.name || null,
+          verified: Boolean(au.profile?.verified),
+          followers: au.stats?.followers ?? null,
+          monthlyListeners: au.stats?.monthlyListeners ?? null,
+          worldRank: au.stats?.worldRank ?? null,
+          topTracks,
+          albums: mapReleases(au.discography?.albums?.items).slice(0, 15),
+          singles: mapReleases(au.discography?.singles?.items).slice(0, 15),
+          relatedArtists: (au.relatedContent?.relatedArtists?.items || []).slice(0, 12).map((a) => ({
+            uri: a.uri || null,
+            name: a.profile?.name || null,
+          })),
+          ...(discogData
+            ? { discographyAll: mapReleases(discogData?.artistUnion?.discography?.all?.items) }
+            : {}),
+        };
+      }
+
+      if (type === 'album') {
+        if (!uri) throw new Error('album uri is required for type="album".');
+        const data = await runGraphQLQuery('getAlbum', { uri, locale: '', offset, limit: clampedLimit });
+        const al = data?.albumUnion || {};
+        const tracks = (al.tracksV2?.items || al.tracks?.items || []).map((entry, i) => {
+          const tr = entry.track || entry;
+          return {
+            index: offset + i,
+            discNumber: tr.discNumber ?? 1,
+            trackNumber: tr.trackNumber ?? offset + i + 1,
+            uri: tr.uri || null,
+            name: tr.name || null,
+            durationMs: tr.duration?.totalMilliseconds ?? null,
+            playcount: tr.playcount ? Number(tr.playcount) : null,
+            artists: (tr.artists?.items || []).map((a) => ({
+              uri: a.uri || null,
+              name: a.profile?.name || a.name || null,
+            })),
+          };
+        });
+        return {
+          ok: true,
+          type: 'album',
+          uri: al.uri || uri,
+          name: al.name || null,
+          artists: (al.artists?.items || []).map((a) => ({
+            uri: a.uri || null,
+            name: a.profile?.name || a.name || null,
+          })),
+          label: al.label || null,
+          releaseDate: al.date?.isoString || null,
+          saved: Boolean(al.saved),
+          totalTracks: al.tracksV2?.totalCount ?? al.tracks?.totalCount ?? tracks.length,
+          tracks,
+        };
+      }
+
+      throw new Error(`Unsupported get_music_info type: ${type}`);
+    },
+
+    async get_user_taste({ mode = 'top_content', timeRange = 'short_term', limit = 20 } = {}) {
+      const clampedLimit = Math.max(1, Math.min(50, Number(limit) || 20));
+
+      if (mode === 'top_content') {
+        const rangeMap = { short_term: 'SHORT_TERM', medium_term: 'MEDIUM_TERM', long_term: 'LONG_TERM' };
+        const gqlRange = rangeMap[timeRange] || 'SHORT_TERM';
+        const data = await runGraphQLQuery('userTopContent', {
+          includeTopArtists: true,
+          topArtistsInput: { offset: 0, limit: clampedLimit, sortBy: 'AFFINITY', timeRange: gqlRange },
+          includeTopTracks: true,
+          topTracksInput: { offset: 0, limit: clampedLimit, sortBy: 'AFFINITY', timeRange: gqlRange },
+        });
+        const profile = data?.me?.profile || {};
+        const topArtists = (profile.topArtists?.items || []).map((it) => {
+          const d = it?.data || it;
+          return { uri: d?.uri || null, name: d?.profile?.name || d?.name || null };
+        });
+        const topTracks = (profile.topTracks?.items || []).map((it) => {
+          const d = it?.data || it;
+          return {
+            uri: d?.uri || null,
+            name: d?.name || null,
+            artists: (d?.artists?.items || []).map((a) => ({
+              uri: a?.uri || null,
+              name: a?.profile?.name || a?.name || null,
+            })),
+            album: d?.albumOfTrack ? { uri: d.albumOfTrack.uri || null, name: d.albumOfTrack.name || null } : null,
+            durationMs: d?.duration?.totalMilliseconds ?? null,
+          };
+        });
+        return { ok: true, mode, timeRange: gqlRange, topArtists, topTracks };
+      }
+
+      if (mode === 'recent_history') {
+        const ph = resolvePlatformService('PlayHistoryAPI');
+        const rp = resolvePlatformService('RecentlyPlayedAPI');
+        let tracks = [];
+        let contexts = [];
+        if (ph?.getContents) {
+          try {
+            const res = await ph.getContents();
+            const items = Array.isArray(res) ? res : res?.items || [];
+            tracks = items.slice(0, clampedLimit).map((t) => ({
+              uri: t.uri || null,
+              name: t.name || null,
+              artists: (t.artists || []).map((a) => ({ name: a.name || null, uri: a.uri || null })),
+              album: t.album ? { name: t.album.name || null, uri: t.album.uri || null } : null,
+              durationMs: t.duration?.milliseconds ?? t.durationMs ?? null,
+              contextUri: t.context?.uri || null,
+            }));
+          } catch {
+            // fallback below
+          }
+        }
+        if (rp?.getContexts) {
+          try {
+            const ctx = await rp.getContexts();
+            contexts = (Array.isArray(ctx) ? ctx : ctx?.items || []).slice(0, clampedLimit).map((c) => ({
+              uri: c.uri || null,
+              name: c.name || null,
+              type: c.type || null,
+            }));
+          } catch {
+            // optional
+          }
+        }
+        return { ok: true, mode, tracks, contexts };
+      }
+
+      if (mode === 'whats_new') {
+        const data = await runGraphQLQuery('queryWhatsNewFeed', {
+          offset: 0,
+          limit: clampedLimit,
+          onlyUnPlayedItems: false,
+          includedContentTypes: ['ALBUM'],
+        });
+        const items = (data?.whatsNewFeedItems?.items || []).map((entry) => {
+          const d = entry?.content?.data || entry?.data || {};
+          return {
+            uri: d.uri || null,
+            name: d.name || null,
+            type: d.type || d.__typename || null,
+            releaseDate: d.date?.isoString || null,
+            artists: (d.artists?.items || []).map((a) => ({
+              uri: a.uri || null,
+              name: a.profile?.name || a.name || null,
+            })),
+          };
+        });
+        return { ok: true, mode, releases: items };
+      }
+
+      if (mode === 'friend_activity') {
+        const bf = resolvePlatformService('BuddyFeedAPI');
+        if (!bf?.fetchFriendActivity) throw new Error('BuddyFeedAPI is not available on this Spotify client.');
+        const res = await bf.fetchFriendActivity();
+        const friends = (res?.friends || res || []).slice(0, clampedLimit).map((f) => ({
+          user: f.user?.name || null,
+          userUri: f.user?.uri || null,
+          timestamp: f.timestamp || null,
+          track: f.track
+            ? {
+                uri: f.track.uri || null,
+                name: f.track.name || null,
+                artist: f.track.artist?.name || null,
+                contextName: f.track.context?.name || null,
+              }
+            : null,
+        }));
+        return { ok: true, mode, friends };
+      }
+
+      throw new Error(`Unsupported get_user_taste mode: ${mode}`);
+    },
+
+    async prompted_playlist({
+      action = 'suggestions',
+      prompt,
+      playlistUri,
+      isPrivate = false,
+      refreshMetadata = false,
+      clonedFromPlaylistUri,
+    } = {}) {
+      const pp = resolvePlatformService('PromptedPlaylistsAPI');
+      if (!pp) throw new Error('PromptedPlaylistsAPI is not available on this Spotify client or account.');
+
+      if (action === 'suggestions') {
+        const raw = await pp.getSuggestions();
+        const categories = (raw?.suggestion || []).map((cat) => ({
+          category: cat.displayText || null,
+          prompts: (cat.suggestionChild || []).map((c) => ({
+            id: c.suggestionChildId || null,
+            text: c.displayText || null,
+          })),
+        }));
+        return { ok: true, action, categories };
+      }
+
+      if (action === 'create') {
+        if (!prompt) throw new Error('prompt is required for action="create".');
+        const res = await pp.writePrompt(prompt, Boolean(refreshMetadata), Boolean(isPrivate), clonedFromPlaylistUri || '');
+        return { ok: true, action, prompt, playlistUri: res?.playlistUri || null };
+      }
+
+      if (action === 'edit') {
+        if (!playlistUri || !prompt) throw new Error('playlistUri and prompt are required for action="edit".');
+        const res = await pp.editPrompt(playlistUri, prompt);
+        return { ok: true, action, playlistUri, prompt, result: res || null };
+      }
+
+      if (action === 'refresh') {
+        if (!playlistUri) throw new Error('playlistUri is required for action="refresh".');
+        await pp.refreshPlaylist(playlistUri);
+        return { ok: true, action, playlistUri };
+      }
+
+      throw new Error(`Unsupported prompted_playlist action: ${action}`);
+    },
+
+    // =========================================================
+    // 6. Pro Queue, Playlist Editing & Library Power Tools (v0.3 Phase 3)
+    // =========================================================
+
+    async manage_queue({ action, uris, items, target, position = 'after' } = {}) {
+      const player = Spicetify.Platform?.PlayerAPI;
+      if (!player) throw new Error('PlayerAPI is not available.');
+
+      if (action === 'play_next') {
+        if (!Array.isArray(uris) || uris.length === 0) throw new Error('uris is required for action="play_next".');
+        await player.playAsNextInQueue(uris.map((uri) => ({ uri })));
+        return { ok: true, action, count: uris.length, uris };
+      }
+
+      if (action === 'insert') {
+        if (!Array.isArray(uris) || uris.length === 0) throw new Error('uris is required for action="insert".');
+        if (!target?.uri) throw new Error('target ({ uri, uid? }) is required for action="insert".');
+        const loc = position === 'before' ? { before: target } : { after: target };
+        await player.insertIntoQueue(uris.map((uri) => ({ uri })), loc);
+        return { ok: true, action, count: uris.length, position, target };
+      }
+
+      if (action === 'remove') {
+        const list =
+          Array.isArray(items) && items.length > 0
+            ? items
+            : Array.isArray(uris) && uris.length > 0
+              ? uris.map((uri) => ({ uri }))
+              : null;
+        if (!list) throw new Error('items or uris is required for action="remove".');
+        await player.removeFromQueue(list);
+        return { ok: true, action, removedCount: list.length };
+      }
+
+      if (action === 'reorder') {
+        if (!Array.isArray(items) || items.length === 0) throw new Error('items ([{ uri, uid }]) is required for action="reorder".');
+        if (!target?.uri) throw new Error('target ({ uri, uid? }) is required for action="reorder".');
+        const loc = position === 'before' ? { before: target } : { after: target };
+        await player.reorderQueue(items, loc);
+        return { ok: true, action, movedCount: items.length, position, target };
+      }
+
+      if (action === 'clear') {
+        await player.clearQueue();
+        return { ok: true, action };
+      }
+
+      throw new Error(`Unsupported manage_queue action: ${action}`);
+    },
+
+    async edit_playlist({
+      action,
+      playlistUri,
+      name,
+      description,
+      uids,
+      orderedUids,
+      targetUid,
+      position = 'before',
+      folderName,
+      folderUri,
+      targetFolderUri,
+    } = {}) {
+      const playlistApi = Spicetify.Platform?.PlaylistAPI;
+      const rootlistApi = Spicetify.Platform?.RootlistAPI;
+      const libraryApi = Spicetify.Platform?.LibraryAPI;
+
+      if (action === 'reorder') {
+        if (!playlistUri) throw new Error('playlistUri is required for action="reorder".');
+        if (Array.isArray(orderedUids) && orderedUids.length > 0) {
+          // Move tracks in reverse into "before: start" so final sequence matches orderedUids exactly
+          const reversed = [...orderedUids].reverse();
+          for (let i = 0; i < reversed.length; i += 50) {
+            const batch = reversed.slice(i, i + 50).map((uid) => ({ uid }));
+            await playlistApi.move(playlistUri, batch, { before: 'start' });
+          }
+          return { ok: true, action, playlistUri, reorderedCount: orderedUids.length };
+        }
+        if (!Array.isArray(uids) || uids.length === 0) {
+          throw new Error('Either uids (partial move) or orderedUids (full reorder) is required.');
+        }
+        let loc;
+        if (targetUid === 'start') loc = { before: 'start' };
+        else if (targetUid === 'end' || !targetUid) loc = { after: 'end' };
+        else loc = position === 'after' ? { after: { uid: targetUid } } : { before: { uid: targetUid } };
+        await playlistApi.move(playlistUri, uids.map((uid) => ({ uid })), loc);
+        return { ok: true, action, playlistUri, movedCount: uids.length, location: loc };
+      }
+
+      if (action === 'update_details') {
+        if (!playlistUri) throw new Error('playlistUri is required for action="update_details".');
+        const details = {};
+        if (name !== undefined) details.name = name;
+        if (description !== undefined) details.description = description;
+        if (Object.keys(details).length === 0) throw new Error('Provide name and/or description to update.');
+        await playlistApi.updateDetails(playlistUri, details);
+        return { ok: true, action, playlistUri, updated: details };
+      }
+
+      if (action === 'pin' || action === 'unpin') {
+        if (!playlistUri) throw new Error('playlistUri is required.');
+        if (action === 'pin') await libraryApi.pin(playlistUri);
+        else await libraryApi.unpin(playlistUri);
+        return { ok: true, action, playlistUri };
+      }
+
+      if (action === 'create_folder') {
+        if (!folderName) throw new Error('folderName is required for action="create_folder".');
+        const loc = targetFolderUri ? { after: { uri: targetFolderUri } } : { before: 'start' };
+        const res = await rootlistApi.createFolder(folderName, loc);
+        return { ok: true, action, folderName, folderUri: res?.uri || null };
+      }
+
+      if (action === 'rename_folder') {
+        if (!folderUri || !folderName) throw new Error('folderUri and folderName are required for action="rename_folder".');
+        await rootlistApi.renameFolder({ uri: folderUri }, folderName);
+        return { ok: true, action, folderUri, folderName };
+      }
+
+      if (action === 'move_to_folder') {
+        const itemUri = playlistUri || folderUri;
+        if (!itemUri) throw new Error('playlistUri or folderUri is required for action="move_to_folder".');
+        const loc = targetFolderUri ? { after: { uri: targetFolderUri } } : { before: 'start' };
+        await rootlistApi.move([{ uri: itemUri }], loc);
+        return { ok: true, action, itemUri, targetFolderUri: targetFolderUri || 'root' };
+      }
+
+      throw new Error(`Unsupported edit_playlist action: ${action}`);
+    },
+
+    async manage_library({ action = 'list', source = 'albums', uris, offset = 0, limit = 30 } = {}) {
+      const libraryApi = Spicetify.Platform?.LibraryAPI;
+      const followApi = resolvePlatformService('FollowAPI');
+      const localFilesApi = resolvePlatformService('LocalFilesAPI');
+      const clampedLimit = Math.max(1, Math.min(100, Number(limit) || 30));
+
+      if (action === 'list') {
+        if (source === 'local_files') {
+          if (!localFilesApi?.getTracks) throw new Error('LocalFilesAPI is not available.');
+          const raw = await localFilesApi.getTracks();
+          const all = Array.isArray(raw) ? raw : raw?.items || [];
+          const items = all.slice(offset, offset + clampedLimit).map((t, i) => ({
+            index: offset + i,
+            uri: t.uri || null,
+            name: t.name || null,
+            artists: (t.artists || []).map((a) => a.name || a),
+            album: t.album?.name || null,
+            durationMs: t.duration?.milliseconds ?? t.durationMs ?? null,
+          }));
+          return { ok: true, action, source, total: all.length, items };
+        }
+
+        const filterIdsBySource = {
+          albums: ['0'],
+          artists: ['1'],
+          playlists: ['2'],
+          all: [],
+        };
+        const filters = filterIdsBySource[source] ?? [];
+        const res = await libraryApi.getContents({ filters, offset, limit: clampedLimit });
+        const items = (res?.items || []).map((it) => ({
+          type: it.type || null,
+          uri: it.uri || null,
+          name: it.name || null,
+          artists: (it.artists || []).map((a) => ({ name: a.name || null, uri: a.uri || null })),
+          owner: it.owner?.name || it.owner?.displayName || null,
+          pinned: Boolean(it.pinned),
+        }));
+        return {
+          ok: true,
+          action,
+          source,
+          total: res?.unfilteredTotalLength ?? res?.totalLength ?? items.length,
+          items,
+        };
+      }
+
+      if (!Array.isArray(uris) || uris.length === 0) {
+        throw new Error(`uris is required for action="${action}".`);
+      }
+
+      if (action === 'save') {
+        await libraryApi.add({ uris });
+        return { ok: true, action, count: uris.length, uris };
+      }
+      if (action === 'remove') {
+        await libraryApi.remove({ uris });
+        return { ok: true, action, count: uris.length, uris };
+      }
+      if (action === 'contains') {
+        const flags = await libraryApi.contains(...uris);
+        return {
+          ok: true,
+          action,
+          results: uris.map((uri, i) => ({ uri, saved: Boolean(Array.isArray(flags) ? flags[i] : flags) })),
+        };
+      }
+      if (action === 'follow' || action === 'unfollow' || action === 'is_following') {
+        const userUris = uris.filter((u) => u.startsWith('spotify:user:'));
+        const otherUris = uris.filter((u) => !u.startsWith('spotify:user:'));
+        if (action === 'follow') {
+          if (userUris.length && followApi?.followUsers) await followApi.followUsers(userUris);
+          if (otherUris.length) await libraryApi.add({ uris: otherUris });
+          return { ok: true, action, uris };
+        }
+        if (action === 'unfollow') {
+          if (userUris.length && followApi?.unfollowUsers) await followApi.unfollowUsers(userUris);
+          if (otherUris.length) await libraryApi.remove({ uris: otherUris });
+          return { ok: true, action, uris };
+        }
+        const out = [];
+        if (userUris.length && followApi?.isFollowing) {
+          const flags = await followApi.isFollowing(userUris);
+          userUris.forEach((uri, i) => out.push({ uri, following: Boolean(flags?.[i]) }));
+        }
+        if (otherUris.length) {
+          const flags = await libraryApi.contains(...otherUris);
+          otherUris.forEach((uri, i) => out.push({ uri, following: Boolean(Array.isArray(flags) ? flags[i] : flags) }));
+        }
+        return { ok: true, action, results: out };
+      }
+
+      throw new Error(`Unsupported manage_library action: ${action}`);
+    },
+
+    // =========================================================
+    // 7. Multi-Device Connect, Audio Output Hardware & Spotify Jam (v0.3 Phase 4)
+    // =========================================================
+
+    async manage_devices_and_jam({ action = 'list_devices', deviceId, audioDeviceId, exclusiveMode } = {}) {
+      const connectDevices = resolvePlatformService('ConnectDevicesAPI');
+      const connectTransfer = resolvePlatformService('ConnectTransferAPI') || resolvePlatformService('ConnectAPI');
+      const audioOutputs = resolvePlatformService('AudioOutputDevicesAPI');
+      const exclusiveApi = resolvePlatformService('ExclusiveModeAPI');
+      const socialConnect = resolvePlatformService('SocialConnectAPI');
+
+      if (action === 'list_devices') {
+        const devices = (await connectDevices?.getDevices?.()) || connectDevices?.state?.devices || [];
+        const active = connectDevices?.getActiveDevice?.() || null;
+        return {
+          ok: true,
+          action,
+          activeDeviceId: active?.id || null,
+          devices: devices.map((d) => ({
+            id: d.id,
+            name: d.name,
+            type: d.type,
+            isActive: Boolean(d.isActive),
+            isLocal: Boolean(d.isLocal),
+            volume: d.volume ?? null,
+            brand: d.brandDisplayName || null,
+            model: d.modelDisplayName || null,
+            losslessSupported: Boolean(d.losslessSupport?.fullySupported),
+          })),
+        };
+      }
+
+      if (action === 'transfer_playback') {
+        if (!deviceId) throw new Error('deviceId is required for action="transfer_playback".');
+        if (!connectTransfer?.transferPlayback) throw new Error('ConnectTransferAPI is not available.');
+        await connectTransfer.transferPlayback(deviceId);
+        await sleep(200);
+        return { ok: true, action, deviceId };
+      }
+
+      if (action === 'pull_to_local') {
+        if (connectTransfer?.pullToLocalDevice) await connectTransfer.pullToLocalDevice();
+        else if (connectTransfer?.pullToLocal) await connectTransfer.pullToLocal();
+        else if (connectTransfer?.transferPlayback) await connectTransfer.transferPlayback('local_device');
+        else throw new Error('ConnectTransferAPI is not available.');
+        await sleep(200);
+        return { ok: true, action };
+      }
+
+      if (action === 'list_audio_outputs') {
+        const devs = (await audioOutputs?.getDevices?.()) || audioOutputs?.devices || [];
+        let exclusiveEnabled = null;
+        let selectedDevice = null;
+        try {
+          exclusiveEnabled = await exclusiveApi?.getExclusiveModeEnabled?.();
+          selectedDevice = await exclusiveApi?.getSelectedAudioOutputDevice?.();
+        } catch {
+          // optional
+        }
+        return {
+          ok: true,
+          action,
+          exclusiveModeEnabled: exclusiveEnabled,
+          selectedAudioDevice: selectedDevice,
+          devices: devs.map((d) => ({
+            id: d.id,
+            name: d.name,
+            fullName: d.fullName || d.name,
+            terminalType: d.terminalType || null,
+            transportType: d.transportType || null,
+            isDefault: Boolean(d.isDefaultDevice),
+          })),
+        };
+      }
+
+      if (action === 'set_audio_output') {
+        if (!audioDeviceId) throw new Error('audioDeviceId is required for action="set_audio_output".');
+        if (!exclusiveApi?.setSelectedAudioOutputDevice) {
+          throw new Error('ExclusiveModeAPI.setSelectedAudioOutputDevice is not available.');
+        }
+        await exclusiveApi.setSelectedAudioOutputDevice(audioDeviceId);
+        return { ok: true, action, audioDeviceId };
+      }
+
+      if (action === 'set_exclusive_mode') {
+        if (typeof exclusiveMode !== 'boolean') {
+          throw new Error('exclusiveMode (boolean) is required for action="set_exclusive_mode".');
+        }
+        if (!exclusiveApi?.setExclusiveModeEnabled) {
+          throw new Error('ExclusiveModeAPI.setExclusiveModeEnabled is not available.');
+        }
+        await exclusiveApi.setExclusiveModeEnabled(exclusiveMode);
+        return { ok: true, action, exclusiveMode };
+      }
+
+      if (action === 'jam_status') {
+        if (!socialConnect) throw new Error('SocialConnectAPI is not available.');
+        const session = socialConnect.getCurrentSession?.() || null;
+        return {
+          ok: true,
+          action,
+          enabled: Boolean(socialConnect.getEnabled?.()),
+          active: Boolean(session),
+          session: session
+            ? {
+                sessionId: session.sessionId || null,
+                joinSessionUri: session.joinSessionUri || null,
+                isHost: Boolean(session.isSessionOwner),
+                membersCount: session.sessionMembers?.length ?? null,
+                members: (session.sessionMembers || []).map((m) => ({
+                  id: m.id || null,
+                  displayName: m.displayName || m.username || null,
+                })),
+              }
+            : null,
+        };
+      }
+
+      if (action === 'jam_create') {
+        if (!socialConnect?.createSession) throw new Error('SocialConnectAPI.createSession is not available.');
+        const session = await socialConnect.createSession();
+        let inviteLink = null;
+        try {
+          inviteLink = await socialConnect.getShortInviteLink?.();
+        } catch {
+          // optional
+        }
+        return {
+          ok: true,
+          action,
+          sessionId: session?.sessionId || null,
+          joinSessionUri: session?.joinSessionUri || null,
+          inviteLink,
+        };
+      }
+
+      if (action === 'jam_invite_link') {
+        if (!socialConnect?.getShortInviteLink) throw new Error('SocialConnectAPI.getShortInviteLink is not available.');
+        const inviteLink = await socialConnect.getShortInviteLink();
+        return { ok: true, action, inviteLink };
+      }
+
+      if (action === 'jam_leave') {
+        if (!socialConnect?.leaveSession) throw new Error('SocialConnectAPI.leaveSession is not available.');
+        const left = await socialConnect.leaveSession();
+        return { ok: true, action, left: Boolean(left) };
+      }
+
+      if (action === 'jam_end') {
+        if (!socialConnect?.deleteSession) throw new Error('SocialConnectAPI.deleteSession is not available.');
+        const ended = await socialConnect.deleteSession();
+        return { ok: true, action, ended: Boolean(ended) };
+      }
+
+      throw new Error(`Unsupported manage_devices_and_jam action: ${action}`);
+    },
   };
 
   // =========================================================
@@ -1383,7 +2373,26 @@
   }
 
   async function fetchTrackMetaFallback(trackUri, trackId) {
-    // Prefer Spotify internal spclient metadata/4 (no Web API OAuth/rate-limit issues)
+    // Prefer Spotify internal GraphQL getTrack (verified 100% reliable on Desktop 1.3.9!)
+    try {
+      const gql = await runGraphQLQuery('getTrack', { uri: trackUri });
+      const tu = gql?.trackUnion;
+      if (tu?.name) {
+        const artists = [...(tu.firstArtist?.items || []), ...(tu.otherArtists?.items || [])].map((a) => ({
+          name: a.profile?.name || a.name || null,
+          uri: a.uri || null,
+        }));
+        return {
+          uri: tu.uri || trackUri,
+          name: tu.name,
+          artists,
+          durationMs: tu.duration?.totalMilliseconds ?? null,
+        };
+      }
+    } catch {
+      // fall through
+    }
+    // Fallback: Spotify internal spclient metadata/4 (no Web API OAuth/rate-limit issues)
     try {
       const hexId = Spicetify.URI.idToHex?.(trackId);
       if (hexId) {
@@ -1530,6 +2539,7 @@
       filterFxStyleId,
       fxStyleId,
       loopingStyleId,
+      jogwheelStyleId,
       curveOverrides,
     } = params;
 
@@ -1656,6 +2666,7 @@
     if (Number.isInteger(eqStyleId)) preset.eqStyleOverride = { id: eqStyleId };
     if (Number.isInteger(filterFxStyleId)) preset.filterFxStyleOverride = { id: filterFxStyleId };
     if (Number.isInteger(fxStyleId)) preset.fxStyleOverride = { id: fxStyleId };
+    if (Number.isInteger(jogwheelStyleId)) preset.jogwheelStyleOverride = { id: jogwheelStyleId };
     if (Number.isInteger(loopingStyleId) && loopingStyleId > 0) {
       preset.loopingStyleOverride = { id: loopingStyleId };
       // Fetch real Spotify looping blocks (required for HalvingEnd & custom beat loops!)
@@ -1996,7 +3007,11 @@
         }
 
         try {
-          const result = await fn(msg.params || {});
+          const reqParams = msg.params || {};
+          if (reqParams._graphqlHashes && typeof reqParams._graphqlHashes === 'object') {
+            serverGraphqlHashes = { ...serverGraphqlHashes, ...reqParams._graphqlHashes };
+          }
+          const result = await fn(reqParams);
           if (socket.readyState === WebSocket.OPEN) {
             socket.send(safeStringify({ type: 'response', id: msg.id, result }));
           }

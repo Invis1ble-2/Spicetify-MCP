@@ -2,7 +2,13 @@
 // beat grids, vocal activity strips, and overlaid Volume/EQ/Filter automation curves.
 
 import zlib from 'node:zlib';
-import { evaluateSpotifyCurve, extractBeatGrid, formatMs } from './dj-analyzer.mjs';
+import {
+  decodeVocalActivityProto,
+  evaluateSpotifyCurve,
+  extractBeatGrid,
+  formatMs,
+  getVocalActivityInRange,
+} from './dj-analyzer.mjs';
 
 // =========================================================
 // 1. Minimal Zero-Dep RGB PNG Encoder (zlib + CRC32)
@@ -297,19 +303,34 @@ function paintThreeBandLane(canvas, waveform, { x0, width, yTop, height, windowS
   }
 }
 
-function paintVocalStrip(canvas, lyricsLines, { x0, width, yTop, height, windowStartMs, windowEndMs }) {
-  if (!Array.isArray(lyricsLines) || lyricsLines.length === 0) return;
+function paintVocalStrip(canvas, lyricsLines, vocalActivity, { x0, width, yTop, height, windowStartMs, windowEndMs }) {
   const spanMs = Math.max(1, windowEndMs - windowStartMs);
-  for (let i = 0; i < lyricsLines.length; i++) {
-    const line = lyricsLines[i];
-    const sMs = line.ms;
-    const nextMs = lyricsLines[i + 1]?.ms ?? sMs + 2800;
-    const eMs = Math.min(nextMs - 80, sMs + 3400);
-    if (eMs < windowStartMs || sMs > windowEndMs) continue;
-    const px0 = x0 + Math.max(0, ((sMs - windowStartMs) / spanMs) * width);
-    const px1 = x0 + Math.min(width, ((eMs - windowStartMs) / spanMs) * width);
-    if (px1 > px0) {
-      canvas.fillRect(px0, yTop, Math.max(2, px1 - px0), height, [46, 213, 115], 0.85);
+  if (Array.isArray(lyricsLines) && lyricsLines.length > 0) {
+    for (let i = 0; i < lyricsLines.length; i++) {
+      const line = lyricsLines[i];
+      const sMs = line.ms;
+      const nextMs = lyricsLines[i + 1]?.ms ?? sMs + 2800;
+      const eMs = Math.min(nextMs - 80, sMs + 3400);
+      if (eMs < windowStartMs || sMs > windowEndMs) continue;
+      const px0 = x0 + Math.max(0, ((sMs - windowStartMs) / spanMs) * width);
+      const px1 = x0 + Math.min(width, ((eMs - windowStartMs) / spanMs) * width);
+      if (px1 > px0) {
+        canvas.fillRect(px0, yTop, Math.max(2, px1 - px0), height, [46, 213, 115], 0.85);
+      }
+    }
+    return;
+  }
+  // Fallback: Spotify MetadataExtension 218 acoustic vocal activity (works on un-lyriced tracks!)
+  if (!vocalActivity?.frames?.length) return;
+  const cols = Math.min(width, 240);
+  const colW = width / cols;
+  for (let c = 0; c < cols; c++) {
+    const t0 = windowStartMs + (c / cols) * spanMs;
+    const t1 = windowStartMs + ((c + 1) / cols) * spanMs;
+    if (t1 < 0) continue;
+    const va = getVocalActivityInRange(vocalActivity, Math.max(0, t0), Math.max(0, t1));
+    if (va && va.activeRatio >= 0.35) {
+      canvas.fillRect(x0 + c * colW, yTop, Math.ceil(colW), height, [45, 212, 191], 0.8);
     }
   }
 }
@@ -395,9 +416,10 @@ export function renderTrackWaveformPng(
     windowEndMs: winEnd,
   });
 
-  // Vocal activity strip
+  // Vocal activity strip (synced lyrics or acoustic MetadataExtension 218 fallback)
   const lyrics = extractLyricLines(raw);
-  paintVocalStrip(canvas, lyrics, {
+  const vocalActivity = lyrics.length === 0 ? decodeVocalActivityProto(raw?.vocalActivity) : null;
+  paintVocalStrip(canvas, lyrics, vocalActivity, {
     x0: marginX,
     width: laneW,
     yTop: headerH + 3,
@@ -521,10 +543,12 @@ export function renderTransitionWaveformPng(
     windowEndMs: viewEndB,
   });
 
-  // Vocal activity strips
+  // Vocal activity strips (synced lyrics or acoustic MetadataExtension 218 fallback)
   const lyricsA = extractLyricLines(rawA);
   const lyricsB = extractLyricLines(rawB);
-  paintVocalStrip(canvas, lyricsA, {
+  const vocalActA = lyricsA.length === 0 ? decodeVocalActivityProto(rawA?.vocalActivity) : null;
+  const vocalActB = lyricsB.length === 0 ? decodeVocalActivityProto(rawB?.vocalActivity) : null;
+  paintVocalStrip(canvas, lyricsA, vocalActA, {
     x0: marginX,
     width: laneW,
     yTop: laneAY - 7,
@@ -532,7 +556,7 @@ export function renderTransitionWaveformPng(
     windowStartMs: viewStartA,
     windowEndMs: viewEndA,
   });
-  paintVocalStrip(canvas, lyricsB, {
+  paintVocalStrip(canvas, lyricsB, vocalActB, {
     x0: marginX,
     width: laneW,
     yTop: laneBY + laneH + 2,
@@ -611,8 +635,14 @@ export function renderTransitionWaveformPng(
       canvas.fillRect(sx, stripY + 19, sw, 6, [239, 68, 68], 0.9); // Red: low-end / drum hole!
     }
 
-    const vocA = lyricsA.some((l) => l.ms >= tA0 - 1500 && l.ms <= tA1 + 200);
-    const vocB = lyricsB.some((l) => l.ms >= tB0 - 1500 && l.ms <= tB1 + 200);
+    const vocA =
+      lyricsA.length > 0
+        ? lyricsA.some((l) => l.ms >= tA0 - 1500 && l.ms <= tA1 + 200)
+        : Boolean(vocalActA && getVocalActivityInRange(vocalActA, tA0, tA1)?.activeRatio >= 0.35);
+    const vocB =
+      lyricsB.length > 0
+        ? lyricsB.some((l) => l.ms >= tB0 - 1500 && l.ms <= tB1 + 200)
+        : Boolean(vocalActB && getVocalActivityInRange(vocalActB, tB0, tB1)?.activeRatio >= 0.35);
     if (vocA && vocB) {
       vocalClashSamples++;
       canvas.fillRect(sx, stripY, sw, 5, [251, 146, 60], 0.85); // Amber: vocal clash!

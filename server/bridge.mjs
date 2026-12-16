@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import http from 'node:http';
 import { WebSocketServer } from 'ws';
 import { DEFAULT_HOST, DEFAULT_PORT } from './config.mjs';
-import { loadSearchGraphQLHashes } from './hash-loader.mjs';
+import { loadGraphQLHashes } from './hash-loader.mjs';
 
 const ALLOWED_ORIGINS = new Set([
   'https://xpui.app.spotify.com',
@@ -39,7 +39,7 @@ export class SpicetifyBridge {
     this.requireWsToken =
       options.requireWsToken ?? process.env.SPICETIFY_MCP_REQUIRE_TOKEN === '1';
     this.requestTimeoutMs = options.requestTimeoutMs || 15000;
-    this.graphqlHashes = options.graphqlHashes || loadSearchGraphQLHashes();
+    this.graphqlHashes = options.graphqlHashes || loadGraphQLHashes();
 
     this.mode = 'stopped'; // 'primary' | 'relay' | 'stopped'
     this.httpServer = null;
@@ -59,7 +59,7 @@ export class SpicetifyBridge {
     if (this.mode !== 'stopped') return this.getStatus();
 
     const server = http.createServer((req, res) => this.#handleHttp(req, res));
-    const wss = new WebSocketServer({ noServer: true, maxPayload: 4 * 1024 * 1024 });
+    const wss = new WebSocketServer({ noServer: true, maxPayload: 8 * 1024 * 1024 });
 
     server.on('upgrade', (req, socket, head) => {
       const origin = req.headers.origin;

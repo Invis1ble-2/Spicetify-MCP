@@ -107,6 +107,17 @@ export const DJ_LOOPING_STYLES = Object.freeze({
   HalvingEnd: 5,
 });
 
+export const DJ_JOGWHEEL_STYLES = Object.freeze({
+  None: 0,
+  Spinback1Beat: 1,
+  Spinback2Beat: 2,
+  Spinback4Beat: 3,
+  VinylStop1BeatEarly: 4,
+  VinylStop1BeatMid: 5,
+  VinylStop1BeatEnd: 6,
+  VinylStop4Beat: 7,
+});
+
 export const BEATMATCH_PREFERENCE = Object.freeze({
   auto: 0,
   off: 1,
@@ -138,6 +149,17 @@ const STYLE_ALIASES = Object.freeze({
   lpfo: 'LowPassFilterOut',
   lpfilpfo: 'LowPassFilterInLowPassFilterOut',
   lpfihpfo: 'LowPassFilterInFilterOut',
+  // Jogwheel / CDJ friendly aliases
+  spinback: 'Spinback2Beat',
+  backspin: 'Spinback2Beat',
+  backspin1: 'Spinback1Beat',
+  backspin2: 'Spinback2Beat',
+  backspin4: 'Spinback4Beat',
+  vinylstop: 'VinylStop1BeatEnd',
+  vinylbrake: 'VinylStop1BeatEnd',
+  brake: 'VinylStop1BeatEnd',
+  slowbrake: 'VinylStop4Beat',
+  vinylbrake4: 'VinylStop4Beat',
 });
 
 function normalizeKey(str) {
@@ -180,6 +202,7 @@ export function getDjStyleCatalog() {
     filterFxStyles: Object.keys(DJ_FILTER_FX_STYLES),
     tailFxStyles: Object.keys(DJ_TAIL_FX_STYLES),
     loopingStyles: Object.keys(DJ_LOOPING_STYLES),
+    jogwheelStyles: Object.keys(DJ_JOGWHEEL_STYLES),
     curveTemplates: ['hard_drum_swap', 'hard_drum_swap_end', 'instant_low_takeover', 'clean_cut_echo'],
   };
 }
@@ -713,6 +736,195 @@ function summarizeWaveformRange(waveform, startMs, endMs) {
   };
 }
 
+// =========================================================
+// 3b. Zero-Dependency Protobuf Decoders (MetadataExt 218 & 247)
+// =========================================================
+
+function toUint8Array(rawBytes) {
+  if (!rawBytes) return null;
+  if (rawBytes instanceof Uint8Array) return rawBytes;
+  if (Array.isArray(rawBytes)) return Uint8Array.from(rawBytes);
+  if (typeof rawBytes === 'string') {
+    try {
+      return Uint8Array.from(Buffer.from(rawBytes, 'base64'));
+    } catch {
+      return null;
+    }
+  }
+  if (typeof rawBytes === 'object') {
+    if (rawBytes.value) return toUint8Array(rawBytes.value);
+    const keys = Object.keys(rawBytes);
+    if (keys.length > 0 && /^\d+$/.test(keys[0])) {
+      const out = new Uint8Array(keys.length);
+      for (const k of keys) {
+        const idx = Number(k);
+        if (idx >= 0 && idx < out.length) out[idx] = Number(rawBytes[k]) & 0xff;
+      }
+      return out;
+    }
+  }
+  return null;
+}
+
+function readVarint(buf, state) {
+  let val = 0;
+  let mult = 1;
+  while (state.pos < buf.length) {
+    const b = buf[state.pos++];
+    val += (b & 0x7f) * mult;
+    if ((b & 0x80) === 0) return val;
+    mult *= 128;
+    if (mult > 2 ** 53) break;
+  }
+  return val;
+}
+
+function skipWireField(buf, state, wire) {
+  if (wire === 0) readVarint(buf, state);
+  else if (wire === 1) state.pos += 8;
+  else if (wire === 2) {
+    const len = readVarint(buf, state);
+    state.pos += len;
+  } else if (wire === 5) state.pos += 4;
+  else state.pos = buf.length;
+}
+
+/**
+ * Decodes Spotify MetadataExtension 218 (spotify.playlistmixing.extensions.mixvocalactivity.VocalActivity).
+ * Wire format verified on Spotify Desktop 1.3.9:
+ *   field 1 (float32): sampleRate (e.g. 22050)
+ *   field 2 (varint): version (1)
+ *   field 4 (varint): hopSize (e.g. 315 -> frameMs = 14.2857ms)
+ *   field 5 (bytes): uint8[] vocal activity frames (0..100)
+ */
+export function decodeVocalActivityProto(rawExt) {
+  const buf = toUint8Array(rawExt);
+  if (!buf || buf.length < 6) return null;
+
+  let sampleRate = 22050;
+  let version = 1;
+  let hopSize = 315;
+  let frames = null;
+
+  const state = { pos: 0 };
+  const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  while (state.pos < buf.length) {
+    const tag = readVarint(buf, state);
+    const field = tag >>> 3;
+    const wire = tag & 7;
+    if (field === 1 && wire === 5 && state.pos + 4 <= buf.length) {
+      sampleRate = dv.getFloat32(state.pos, true);
+      state.pos += 4;
+    } else if (field === 2 && wire === 0) {
+      version = readVarint(buf, state);
+    } else if (field === 4 && wire === 0) {
+      hopSize = readVarint(buf, state);
+    } else if (field === 5 && wire === 2) {
+      const len = readVarint(buf, state);
+      const end = Math.min(buf.length, state.pos + len);
+      frames = buf.subarray(state.pos, end);
+      state.pos = end;
+    } else {
+      skipWireField(buf, state, wire);
+    }
+  }
+
+  if (!frames || frames.length === 0 || !Number.isFinite(sampleRate) || sampleRate <= 0 || hopSize <= 0) {
+    return null;
+  }
+  const frameMs = (hopSize / sampleRate) * 1000;
+  return {
+    sampleRate: Math.round(sampleRate),
+    version,
+    hopSize,
+    frameMs,
+    frameCount: frames.length,
+    frames,
+  };
+}
+
+export function getVocalActivityInRange(vocalActivity, startMs, endMs) {
+  if (!vocalActivity?.frames?.length || !vocalActivity.frameMs) return null;
+  const frames = vocalActivity.frames;
+  const i0 = Math.max(0, Math.min(frames.length - 1, Math.floor(startMs / vocalActivity.frameMs)));
+  const i1 = Math.max(i0 + 1, Math.min(frames.length, Math.ceil(endMs / vocalActivity.frameMs)));
+  let sum = 0;
+  let peak = 0;
+  let activeCount = 0;
+  const total = i1 - i0;
+  for (let i = i0; i < i1; i++) {
+    const v = frames[i];
+    sum += v;
+    if (v > peak) peak = v;
+    if (v >= 50) activeCount++;
+  }
+  return {
+    avg: Math.round(sum / total),
+    peak,
+    activeRatio: Number((activeCount / total).toFixed(2)),
+  };
+}
+
+/**
+ * Decodes Spotify MetadataExtension 247 (spotify.playlistmixing.extensions.commontransitionpoint.TransitionPoints).
+ * Wire format verified on Spotify Desktop 1.3.9:
+ *   repeated field 1 (message):
+ *     field 1 (varint): type (1=out, 2=in, etc.)
+ *     field 2 (varint): positionMs
+ *     field 3 (float64): score/weight
+ */
+export function decodeCommonTransitionPointsProto(rawExt, maxPoints = 12) {
+  const buf = toUint8Array(rawExt);
+  if (!buf || buf.length < 4) return [];
+
+  const points = [];
+  const state = { pos: 0 };
+  while (state.pos < buf.length) {
+    const tag = readVarint(buf, state);
+    const field = tag >>> 3;
+    const wire = tag & 7;
+    if (field === 1 && wire === 2) {
+      const len = readVarint(buf, state);
+      const end = Math.min(buf.length, state.pos + len);
+      const sub = buf.subarray(state.pos, end);
+      state.pos = end;
+
+      const s2 = { pos: 0 };
+      const dv = new DataView(sub.buffer, sub.byteOffset, sub.byteLength);
+      let type = 0;
+      let ms = null;
+      let score = 0;
+      while (s2.pos < sub.length) {
+        const t2 = readVarint(sub, s2);
+        const f2 = t2 >>> 3;
+        const w2 = t2 & 7;
+        if (f2 === 1 && w2 === 0) type = readVarint(sub, s2);
+        else if (f2 === 2 && w2 === 0) ms = readVarint(sub, s2);
+        else if (f2 === 3 && w2 === 1 && s2.pos + 8 <= sub.length) {
+          score = dv.getFloat64(s2.pos, true);
+          s2.pos += 8;
+        } else {
+          skipWireField(sub, s2, w2);
+        }
+      }
+      if (ms !== null && Number.isFinite(ms)) {
+        points.push({
+          type: type === 1 ? 'out' : type === 2 ? 'in' : type,
+          ms,
+          ts: formatMs(ms),
+          score: Number(score.toFixed(5)),
+        });
+      }
+    } else {
+      skipWireField(buf, state, wire);
+    }
+  }
+
+  return points
+    .sort((a, b) => b.score - a.score)
+    .slice(0, maxPoints);
+}
+
 function parseSyncedLyrics(lyricsRaw, downbeatsMs) {
   const lines = lyricsRaw?.lyrics?.lines || lyricsRaw?.lines || [];
   const syncType = lyricsRaw?.lyrics?.syncType || lyricsRaw?.syncType || null;
@@ -829,6 +1041,8 @@ export function buildTrackDjBrief(raw, { includeLyrics = true, maxLyricLines = 1
     (waveform?.lows?.length ? waveform.lows.length * (waveform.sampleWindowSizeMs || 20) : 0);
 
   const lyricsParsed = parseSyncedLyrics(raw?.lyrics, beatGrid.downbeatsMs);
+  const vocalActivity = decodeVocalActivityProto(raw?.vocalActivity);
+  const commonTransitionPoints = decodeCommonTransitionPointsProto(raw?.commonTransitionPoints, 10);
 
   // Build section timeline (prefer audio-analysis sections, fallback to 8-bar slices)
   const rawSections = Array.isArray(analysis?.sections) && analysis.sections.length > 0
@@ -849,7 +1063,8 @@ export function buildTrackDjBrief(raw, { includeLyrics = true, maxLyricLines = 1
   const sections = rawSections.map((sec, idx) => {
     const wf = summarizeWaveformRange(waveform, sec.startMs, sec.endMs);
     const secLyrics = lyricsParsed.lines.filter((l) => l.ms >= sec.startMs - 400 && l.ms < sec.endMs);
-    const hasVocals = secLyrics.length > 0;
+    const vocalAct = vocalActivity ? getVocalActivityInRange(vocalActivity, sec.startMs, sec.endMs) : null;
+    const hasVocals = secLyrics.length > 0 || (lyricsParsed.lines.length === 0 && Boolean(vocalAct && vocalAct.activeRatio >= 0.25));
     const startBar = findBarNumber(sec.startMs, beatGrid.downbeatsMs);
     const endBar = findBarNumber(sec.endMs, beatGrid.downbeatsMs);
     const bars = startBar && endBar ? Math.max(1, endBar - startBar) : null;
@@ -873,6 +1088,7 @@ export function buildTrackDjBrief(raw, { includeLyrics = true, maxLyricLines = 1
       bars,
       loudnessDb: sec.loudnessDb,
       bands: wf ? { low: wf.lowAvg, mid: wf.midAvg, high: wf.highAvg, energy: wf.energy, drumPunch: wf.drumPunch } : null,
+      vocalActivityAvg: vocalAct?.avg ?? null,
       hasVocals,
       tags,
       lyricPreview: secLyrics.length > 0 ? secLyrics[0].text : null,
@@ -911,6 +1127,7 @@ export function buildTrackDjBrief(raw, { includeLyrics = true, maxLyricLines = 1
       (analysis?.track?.start_of_fade_out ? Math.round(analysis.track.start_of_fade_out * 1000) : null) ??
       sections[sections.length - 1]?.startMs ??
       null,
+    ...(commonTransitionPoints.length ? { spotifyCommonTransitionPoints: commonTransitionPoints } : {}),
   };
 
   return {
@@ -929,6 +1146,8 @@ export function buildTrackDjBrief(raw, { includeLyrics = true, maxLyricLines = 1
       beatsPerBar: beatGrid.beatsPerBar,
       totalBars: beatGrid.downbeatsMs.length,
       mixable: raw?.mixable ?? null,
+      speedable: raw?.speedable ?? null,
+      hasAcousticVocalActivity: Boolean(vocalActivity),
       loudnessDb: analysis?.track?.loudness ? Number(analysis.track.loudness.toFixed(1)) : null,
       overallBands: globalWf,
     },
@@ -1024,6 +1243,7 @@ function buildBarWindows(raw, fullLyricsLines, windowBars = 4, stepBars = 4) {
   const segments = raw?.audioData?.segments || [];
   const waveform = raw?.waveform || null;
   const lyrics = Array.isArray(fullLyricsLines) ? fullLyricsLines : [];
+  const vocalActivity = lyrics.length === 0 ? decodeVocalActivityProto(raw?.vocalActivity) : null;
 
   const windows = [];
   if (downbeats.length >= windowBars + 1) {
@@ -1033,7 +1253,8 @@ function buildBarWindows(raw, fullLyricsLines, windowBars = 4, stepBars = 4) {
       if (endMs - startMs < 1500) continue;
       const wf = summarizeWaveformRange(waveform, startMs, endMs);
       const feat = averageSegmentsFeature(segments, startMs / 1000, endMs / 1000);
-      const hasVocals = lyrics.some((l) => l.ms >= startMs - 300 && l.ms < endMs);
+      const va = vocalActivity ? getVocalActivityInRange(vocalActivity, startMs, endMs) : null;
+      const hasVocals = lyrics.some((l) => l.ms >= startMs - 300 && l.ms < endMs) || Boolean(va && va.activeRatio >= 0.25);
       windows.push({
         barStart: i + 1,
         bars: windowBars,
@@ -1082,6 +1303,7 @@ export function formatNativeTransitionSummary(transition) {
       filterFxStyle: styleIdToName(DJ_FILTER_FX_STYLES, p.filterFxStyleOverride?.id),
       tailFxStyle: styleIdToName(DJ_TAIL_FX_STYLES, p.fxStyleOverride?.id),
       loopingStyle: styleIdToName(DJ_LOOPING_STYLES, p.loopingStyleOverride?.id),
+      jogwheelStyle: styleIdToName(DJ_JOGWHEEL_STYLES, p.jogwheelStyleOverride?.id),
       hasLoopBlocks: Boolean(p.loopingOutBlocksOverride?.blocks?.length),
       hasCustomCurves: Boolean(
         p.volumeOutCurveOverride ||
