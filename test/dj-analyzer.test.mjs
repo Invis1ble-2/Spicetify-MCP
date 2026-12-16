@@ -164,13 +164,20 @@ test('custom curve builder, zero-hole templates, and PNG 3-band waveform rendere
   ]);
   assert.equal(evaluateSpotifyCurve(stepCurve, 0.25), 0.5);
   assert.equal(evaluateSpotifyCurve(stepCurve, 0.75), 0);
+  assert.ok(stepCurve.curves.every((seg) => seg.end > seg.start), 'no zero-width degenerate segments');
 
   const tpl = buildCurveTemplateOverrides('hard_drum_swap', { swapAt: 0.5 });
   assert.ok(tpl.volumeOutCurveOverride);
   assert.ok(tpl.eqOutCurveOverrides.low);
   assert.ok(tpl.eqInCurveOverrides.low);
+  assert.deepEqual(tpl.filterFxStyleOverride, { id: 0 });
+  assert.equal(tpl.filterOutCurveOverrides, undefined);
   assert.equal(evaluateSpotifyCurve(tpl.eqOutCurveOverrides.low, 0.25), 0.5);
   assert.equal(evaluateSpotifyCurve(tpl.eqInCurveOverrides.low, 0.75), 0.5);
+
+  const echoTpl = buildCurveTemplateOverrides('clean_cut_echo', { swapAt: 0.5 });
+  assert.deepEqual(echoTpl.fxStyleOverride, { id: 4 });
+  assert.ok(echoTpl.fxOutCurveOverrides.echoDryWet);
 
   const custom = compileCustomCurves({
     volumeOut: [{ position: 0, value: 1 }, { position: 1, value: 0, smooth: true }],
@@ -199,4 +206,5 @@ test('custom curve builder, zero-hole templates, and PNG 3-band waveform rendere
   );
   assert.deepEqual([...pngBuffer.subarray(0, 8)], [137, 80, 78, 71, 13, 10, 26, 10]);
   assert.equal(diagnostics.drumHolePercent, 0); // zero drum hole with hard_drum_swap!
+  assert.ok(diagnostics.warnings?.some((w) => w.includes('500ms pre-roll')));
 });

@@ -190,6 +190,7 @@ export function getDjStyleCatalog() {
 
 export function buildSpotifyCurveProto(waypoints) {
   if (!Array.isArray(waypoints) || waypoints.length < 2) return undefined;
+  const STEP_WIDTH = 1 / 512; // Matches Spotify native BassSwap (0.498046875 -> 0.5) click-free step
   const pts = [...waypoints]
     .map((p) => ({
       position: Math.max(0, Math.min(1, Number(p.position ?? p.x ?? 0))),
@@ -204,14 +205,46 @@ export function buildSpotifyCurveProto(waypoints) {
     const b = pts[i + 1];
     if (b.position <= a.position) {
       if (a.value !== b.value) {
-        curves.push({
-          points: [
-            { x: 0, y: a.value },
-            { x: 1, y: b.value },
-          ],
-          start: a.position,
-          end: a.position,
-        });
+        const prev = curves.length > 0 ? curves[curves.length - 1] : null;
+        if (prev && prev.end >= a.position && prev.end - prev.start > STEP_WIDTH * 1.1) {
+          const stepStart = Math.max(prev.start + 1e-4, a.position - STEP_WIDTH);
+          prev.end = stepStart;
+          curves.push({
+            points: [
+              { x: 0, y: a.value },
+              { x: 0.5, y: a.value },
+              { x: 0.5, y: b.value },
+              { x: 1, y: b.value },
+            ],
+            start: stepStart,
+            end: a.position,
+          });
+        } else {
+          const nextPos = pts[i + 2]?.position ?? 1;
+          const stepEnd = Math.min(nextPos > a.position ? nextPos : 1, a.position + STEP_WIDTH);
+          if (stepEnd > a.position) {
+            curves.push({
+              points: [
+                { x: 0, y: a.value },
+                { x: 0.5, y: a.value },
+                { x: 0.5, y: b.value },
+                { x: 1, y: b.value },
+              ],
+              start: a.position,
+              end: stepEnd,
+            });
+            b.position = stepEnd;
+          } else {
+            curves.push({
+              points: [
+                { x: 0, y: a.value },
+                { x: 1, y: b.value },
+              ],
+              start: a.position,
+              end: a.position,
+            });
+          }
+        }
       }
       continue;
     }
@@ -277,12 +310,12 @@ export function buildCurveTemplateOverrides(templateName, { swapAt = 0.5, eqUnit
       { position: 0, value: 0.5 },
       { position: 1, value: 0.5 },
     ]);
-  const neutralFilter = () => ({ cutoff: flatNeutral(), resonance: flatNeutral() });
 
   switch (templateName) {
     case 'hard_drum_swap':
-      // Zero-hole club drum switch: Track A stays 100% loud until swapAt; exact vertical EQ-low step swap, neutral filter!
+      // Zero-hole club drum switch: Track A stays 100% loud until swapAt; click-free EQ-low step swap, filter explicitly None!
       return {
+        filterFxStyleOverride: { id: DJ_FILTER_FX_STYLES.None },
         volumeOutCurveOverride: buildSpotifyCurveProto([
           { position: 0, value: 1 },
           { position: s, value: 1, smooth: true },
@@ -313,13 +346,12 @@ export function buildCurveTemplateOverrides(templateName, { swapAt = 0.5, eqUnit
           mid: flatNeutral(),
           high: flatNeutral(),
         },
-        filterOutCurveOverrides: neutralFilter(),
-        filterInCurveOverrides: neutralFilter(),
       };
 
     case 'hard_drum_swap_end':
-      // Full-energy overlap until final beat drop (x=0.96), then instant low-end handoff, neutral filter!
+      // Full-energy overlap until final beat drop (x=0.96), then instant low-end handoff, filter explicitly None!
       return {
+        filterFxStyleOverride: { id: DJ_FILTER_FX_STYLES.None },
         volumeOutCurveOverride: buildSpotifyCurveProto([
           { position: 0, value: 1 },
           { position: 0.96, value: 1 },
@@ -350,13 +382,12 @@ export function buildCurveTemplateOverrides(templateName, { swapAt = 0.5, eqUnit
           mid: flatNeutral(),
           high: flatNeutral(),
         },
-        filterOutCurveOverrides: neutralFilter(),
-        filterInCurveOverrides: neutralFilter(),
       };
 
     case 'instant_low_takeover':
       // Track A has no drums (outro/breakdown) -> DO NOT strip Track B's kick/bass at all!
       return {
+        filterFxStyleOverride: { id: DJ_FILTER_FX_STYLES.None },
         volumeOutCurveOverride: buildSpotifyCurveProto([
           { position: 0, value: 1 },
           { position: 0.65, value: 0.85, smooth: true },
@@ -383,13 +414,13 @@ export function buildCurveTemplateOverrides(templateName, { swapAt = 0.5, eqUnit
           mid: flatNeutral(),
           high: flatNeutral(),
         },
-        filterOutCurveOverrides: neutralFilter(),
-        filterInCurveOverrides: neutralFilter(),
       };
 
     case 'clean_cut_echo':
       // Cross-genre / wall-of-sound switch: echo tail on A + instant clean drop into B at swapAt
       return {
+        filterFxStyleOverride: { id: DJ_FILTER_FX_STYLES.None },
+        fxStyleOverride: { id: DJ_TAIL_FX_STYLES.EchoHalfCutEnd },
         volumeOutCurveOverride: buildSpotifyCurveProto([
           { position: 0, value: 1 },
           { position: s, value: 1 },
@@ -404,8 +435,6 @@ export function buildCurveTemplateOverrides(templateName, { swapAt = 0.5, eqUnit
         ]),
         eqOutCurveOverrides: { low: flatNeutral(), mid: flatNeutral(), high: flatNeutral() },
         eqInCurveOverrides: { low: flatNeutral(), mid: flatNeutral(), high: flatNeutral() },
-        filterOutCurveOverrides: neutralFilter(),
-        filterInCurveOverrides: neutralFilter(),
         fxOutCurveOverrides: {
           echoDryWet: buildSpotifyCurveProto([
             { position: 0, value: 0 },

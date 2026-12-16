@@ -946,6 +946,7 @@
       }
 
       const recipe = await buildNativeTransitionRecipe(mixApi, params);
+      const warnings = collectTransitionWarnings(recipe);
       await mixApi.playTransitionPreview(recipe, contextUri || trackAUri, trackAUri, trackBUri);
       await sleep(180);
 
@@ -953,6 +954,7 @@
         ok: true,
         action: 'play',
         recipe,
+        ...(warnings.length ? { warnings } : {}),
         previewState: mixApi.getTransitionPreviewState?.() || null,
       };
     },
@@ -1012,8 +1014,16 @@
           trackARowId: pair.trackAUid,
           trackBRowId: pair.trackBUid,
         });
+        const warnings = collectTransitionWarnings(recipe);
         await mixApi.setTransitionForTrack(playlistUri, pair.trackAUid, recipe);
-        return { ok: true, action: 'set_transition', playlistUri, pair, recipe };
+        return {
+          ok: true,
+          action: 'set_transition',
+          playlistUri,
+          pair,
+          recipe,
+          ...(warnings.length ? { warnings } : {}),
+        };
       }
 
       throw new Error(`Unsupported dj_set_playlist_mix action: ${action}`);
@@ -1471,6 +1481,37 @@
 
   const FIXED_LOOP_BEATS = { 8: 1, 1: 2, 2: 4, 3: 8, 4: 16 };
 
+  function isFlatCurveAt(curveObj, targetVal, tol = 0.005) {
+    if (!curveObj?.curves?.length) return true;
+    for (const seg of curveObj.curves) {
+      for (const pt of seg.points || []) {
+        if (Math.abs((pt.y ?? targetVal) - targetVal) > tol) return false;
+      }
+    }
+    return true;
+  }
+
+  function isNeutralFilterGroup(group) {
+    if (!group || typeof group !== 'object') return true;
+    return (
+      isFlatCurveAt(group.cutoff, 0.5) &&
+      isFlatCurveAt(group.resonance, 0.5) &&
+      isFlatCurveAt(group.noiseColor, 0.5)
+    );
+  }
+
+  function collectTransitionWarnings(recipe) {
+    const warnings = [];
+    const ov = recipe?.overlap;
+    if (!ov) return warnings;
+    if (ov.startBMs < 500 && (ov.isBeatmatched || Math.abs((ov.speedB ?? 1) - 1) > 0.001)) {
+      warnings.push(
+        `startBMs (${ov.startBMs}ms) is below Spotify's 500ms pre-roll safety margin; shift startAMs and startBMs forward by >=1 bar to avoid intermittent Track A drop on Spotify Desktop.`
+      );
+    }
+    return warnings;
+  }
+
   async function buildNativeTransitionRecipe(mixApi, params) {
     const {
       trackAUri,
@@ -1594,6 +1635,17 @@
       if (beatmatch === true) beatmatchPreference = 2; // BEATMATCH_PREFERENCE_ON
     }
 
+    // Match Spotify Mix Editor (fc.aH): sync overlap bpmA/bpmB with durationBars/durationMs & normalize itemSpeed
+    if (overlap.isBeatmatched && overlap.durationBars > 0 && overlap.durationMs > 0) {
+      const effectiveBpm = (4 * overlap.durationBars * 60000) / overlap.durationMs;
+      if (Number.isFinite(effectiveBpm) && effectiveBpm > 0) {
+        overlap.bpmA = effectiveBpm;
+        overlap.bpmB = effectiveBpm;
+      }
+    }
+    overlap.itemSpeedA = Number.isFinite(overlap.itemSpeedA) && overlap.itemSpeedA > 0 ? overlap.itemSpeedA : 1;
+    overlap.itemSpeedB = Number.isFinite(overlap.itemSpeedB) && overlap.itemSpeedB > 0 ? overlap.itemSpeedB : 1;
+
     const basePreset = base.preset || { id: 1, type: 3 };
     const preset = {
       ...basePreset,
@@ -1633,10 +1685,29 @@
       if (curveOverrides.volumeInCurveOverride) preset.volumeInCurveOverride = curveOverrides.volumeInCurveOverride;
       if (curveOverrides.eqOutCurveOverrides) preset.eqOutCurveOverrides = curveOverrides.eqOutCurveOverrides;
       if (curveOverrides.eqInCurveOverrides) preset.eqInCurveOverrides = curveOverrides.eqInCurveOverrides;
-      if (curveOverrides.filterOutCurveOverrides) preset.filterOutCurveOverrides = curveOverrides.filterOutCurveOverrides;
-      if (curveOverrides.filterInCurveOverrides) preset.filterInCurveOverrides = curveOverrides.filterInCurveOverrides;
+
+      // Avoid attaching dummy flat-0.5 filter curve overrides; use clean filterFxStyleOverride: { id: 0 } instead
+      const hasFltOverrides = Boolean(curveOverrides.filterOutCurveOverrides || curveOverrides.filterInCurveOverrides);
+      if (hasFltOverrides) {
+        const neutralOut = isNeutralFilterGroup(curveOverrides.filterOutCurveOverrides);
+        const neutralIn = isNeutralFilterGroup(curveOverrides.filterInCurveOverrides);
+        if (neutralOut && neutralIn) {
+          if (!preset.filterFxStyleOverride) preset.filterFxStyleOverride = { id: 0 };
+        } else {
+          if (curveOverrides.filterOutCurveOverrides) preset.filterOutCurveOverrides = curveOverrides.filterOutCurveOverrides;
+          if (curveOverrides.filterInCurveOverrides) preset.filterInCurveOverrides = curveOverrides.filterInCurveOverrides;
+        }
+      }
+
       if (curveOverrides.fxOutCurveOverrides) preset.fxOutCurveOverrides = curveOverrides.fxOutCurveOverrides;
       if (curveOverrides.fxInCurveOverrides) preset.fxInCurveOverrides = curveOverrides.fxInCurveOverrides;
+      // Ensure Spotify mounts a matching tail FX processor when fx curve overrides are present
+      if ((preset.fxOutCurveOverrides || preset.fxInCurveOverrides) && !preset.fxStyleOverride) {
+        const fxGroup = preset.fxOutCurveOverrides || preset.fxInCurveOverrides;
+        if (fxGroup.echoDryWet) preset.fxStyleOverride = { id: 5 }; // EchoHalfOutEnd
+        else if (fxGroup.reverbDryWet) preset.fxStyleOverride = { id: 3 }; // ReverbOutEnd
+        else if (fxGroup.delayDryWet) preset.fxStyleOverride = { id: 9 }; // Delay3QCutEnd
+      }
     }
 
     return {

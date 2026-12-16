@@ -569,8 +569,9 @@ export function renderTransitionWaveformPng(
   const volIn = preset.volumeInCurveOverride || resolvedCurves.volumeIn;
   const eqOutLow = preset.eqOutCurveOverrides?.low || resolvedCurves.eqOutLow;
   const eqInLow = preset.eqInCurveOverrides?.low || resolvedCurves.eqInLow;
-  const fltOut = preset.filterOutCurveOverrides?.cutoff || resolvedCurves.filterOutCutoff;
-  const fltIn = preset.filterInCurveOverrides?.cutoff || resolvedCurves.filterInCutoff;
+  const filterDisabled = preset.filterFxStyleOverride?.id === 0;
+  const fltOut = preset.filterOutCurveOverrides?.cutoff || (filterDisabled ? null : resolvedCurves.filterOutCutoff);
+  const fltIn = preset.filterInCurveOverrides?.cutoff || (filterDisabled ? null : resolvedCurves.filterInCutoff);
 
   paintCurveOverlay(canvas, volOut, { x0: overlapX0, width: overlapW, yTop: laneAY, height: laneH, rgb: [56, 189, 248] });
   paintCurveOverlay(canvas, eqOutLow, { x0: overlapX0, width: overlapW, yTop: laneAY, height: laneH, rgb: [245, 195, 68], neutralValue: 0.5 });
@@ -636,6 +637,13 @@ export function renderTransitionWaveformPng(
     1
   );
 
+  const warnings = [];
+  if (startBMs < 500 && (overlap.isBeatmatched !== false || Math.abs(speedB - 1) > 0.001)) {
+    warnings.push(
+      `startBMs (${Math.round(startBMs)}ms) is below Spotify's 500ms pre-roll safety margin; shift startAMs and startBMs forward by >=1 bar to avoid intermittent Track A drop on Spotify Desktop.`
+    );
+  }
+
   return {
     pngBuffer: canvas.toPngBuffer(),
     diagnostics: {
@@ -643,6 +651,7 @@ export function renderTransitionWaveformPng(
       vocalClashPercent: vocalClashPct,
       viewWindowA: { startMs: Math.round(viewStartA), endMs: Math.round(viewEndA) },
       viewWindowB: { startMs: Math.round(Math.max(0, viewStartB)), endMs: Math.round(viewEndB) },
+      ...(warnings.length ? { warnings } : {}),
     },
   };
 }

@@ -402,7 +402,7 @@ export function createSpicetifyMcpServer(bridge) {
       : null;
     const explicitOverrides = params.customCurves ? compileCustomCurves(params.customCurves) : null;
     if (templateOverrides || explicitOverrides) {
-      resolved.curveOverrides = {
+      const merged = {
         ...(templateOverrides || {}),
         ...(explicitOverrides || {}),
         ...(templateOverrides?.eqOutCurveOverrides || explicitOverrides?.eqOutCurveOverrides
@@ -412,6 +412,21 @@ export function createSpicetifyMcpServer(bridge) {
           ? { eqInCurveOverrides: { ...(templateOverrides?.eqInCurveOverrides || {}), ...(explicitOverrides?.eqInCurveOverrides || {}) } }
           : {}),
       };
+      if (resolved.filterFxStyleId === undefined && merged.filterFxStyleOverride?.id !== undefined && !explicitOverrides?.filterOutCurveOverrides && !explicitOverrides?.filterInCurveOverrides) {
+        resolved.filterFxStyleId = merged.filterFxStyleOverride.id;
+      }
+      if (resolved.fxStyleId === undefined && merged.fxStyleOverride?.id !== undefined) {
+        resolved.fxStyleId = merged.fxStyleOverride.id;
+      }
+      if (resolved.fxStyleId === undefined && (merged.fxOutCurveOverrides || merged.fxInCurveOverrides)) {
+        const fxGroup = merged.fxOutCurveOverrides || merged.fxInCurveOverrides;
+        if (fxGroup.echoDryWet) resolved.fxStyleId = DJ_TAIL_FX_STYLES.EchoHalfOutEnd;
+        else if (fxGroup.reverbDryWet) resolved.fxStyleId = DJ_TAIL_FX_STYLES.ReverbOutEnd;
+        else if (fxGroup.delayDryWet) resolved.fxStyleId = DJ_TAIL_FX_STYLES.Delay3QCutEnd;
+      }
+      delete merged.filterFxStyleOverride;
+      delete merged.fxStyleOverride;
+      resolved.curveOverrides = merged;
     }
 
     const snapInfo = {};
