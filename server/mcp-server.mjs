@@ -1,9 +1,13 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import {
   analyzeDjTransition,
   analyzePlaylistDjArc,
+  buildCurveTemplateOverrides,
   buildTrackDjBrief,
+  compileCustomCurves,
   DJ_EQ_STYLES,
   DJ_FILTER_FX_STYLES,
   DJ_LOOPING_STYLES,
@@ -15,6 +19,7 @@ import {
   resolveStyleId,
   snapMsToBeatGrid,
 } from './dj-analyzer.mjs';
+import { renderTrackWaveformPng, renderTransitionWaveformPng } from './waveform-renderer.mjs';
 
 function okResult(data) {
   return {
@@ -43,7 +48,7 @@ function errResult(err) {
 export function createSpicetifyMcpServer(bridge) {
   const server = new McpServer({
     name: 'spicetify-mcp',
-    version: '0.2.0',
+    version: '0.2.1',
   });
 
   const invoke = async (method, params = {}, timeoutMs) => {
@@ -340,10 +345,35 @@ export function createSpicetifyMcpServer(bridge) {
   );
 
   // =========================================================
-  // 4. AI DJ Analysis, Native Dual-Deck Mixing & Live Console (7)
+  // 4. AI DJ Analysis, Native Dual-Deck Mixing, Visual Waveform & Live Console (8)
   // =========================================================
 
   const styleValueSchema = z.union([z.string().min(1), z.number().int()]).optional();
+
+  const curveWaypointSchema = z.object({
+    position: z.number().min(0).max(1).describe('Normalized timeline position 0..1 across the overlap.'),
+    value: z.number().min(0).max(1).describe('Normalized value 0..1 (Volume: 0=mute, 1=full; EQ: 0=kill, 0.5=unity/0dB, 1=boost; Filter: 0=LPF, 0.5=neutral, 1=HPF).'),
+    smooth: z.boolean().optional().describe('Use smooth S-curve Bezier interpolation to the next point.'),
+  });
+
+  const curveArraySchema = z.array(curveWaypointSchema).min(2).optional();
+
+  const customCurvesSchema = z
+    .object({
+      volumeOut: curveArraySchema,
+      volumeIn: curveArraySchema,
+      eqOut: z.object({ low: curveArraySchema, mid: curveArraySchema, high: curveArraySchema }).optional(),
+      eqIn: z.object({ low: curveArraySchema, mid: curveArraySchema, high: curveArraySchema }).optional(),
+      filterOut: z.object({ cutoff: curveArraySchema, resonance: curveArraySchema, noiseColor: curveArraySchema }).optional(),
+      filterIn: z.object({ cutoff: curveArraySchema, resonance: curveArraySchema, noiseColor: curveArraySchema }).optional(),
+      fxOut: z.object({ echoDryWet: curveArraySchema, reverbDryWet: curveArraySchema, delayDryWet: curveArraySchema }).optional(),
+      fxIn: z.object({ echoDryWet: curveArraySchema, reverbDryWet: curveArraySchema, delayDryWet: curveArraySchema }).optional(),
+    })
+    .optional();
+
+  const curveTemplateSchema = z
+    .enum(['hard_drum_swap', 'hard_drum_swap_end', 'instant_low_takeover', 'clean_cut_echo'])
+    .optional();
 
   async function resolveRecipeRpcParams(params) {
     const resolved = { ...params };
@@ -364,6 +394,24 @@ export function createSpicetifyMcpServer(bridge) {
     }
     if (params.loopingStyle !== undefined) {
       resolved.loopingStyleId = resolveStyleId(DJ_LOOPING_STYLES, params.loopingStyle);
+    }
+
+    // Compile built-in zero-hole curve templates + user customCurves overrides
+    const templateOverrides = params.curveTemplate
+      ? buildCurveTemplateOverrides(params.curveTemplate, { swapAt: params.swapAt ?? 0.5 })
+      : null;
+    const explicitOverrides = params.customCurves ? compileCustomCurves(params.customCurves) : null;
+    if (templateOverrides || explicitOverrides) {
+      resolved.curveOverrides = {
+        ...(templateOverrides || {}),
+        ...(explicitOverrides || {}),
+        ...(templateOverrides?.eqOutCurveOverrides || explicitOverrides?.eqOutCurveOverrides
+          ? { eqOutCurveOverrides: { ...(templateOverrides?.eqOutCurveOverrides || {}), ...(explicitOverrides?.eqOutCurveOverrides || {}) } }
+          : {}),
+        ...(templateOverrides?.eqInCurveOverrides || explicitOverrides?.eqInCurveOverrides
+          ? { eqInCurveOverrides: { ...(templateOverrides?.eqInCurveOverrides || {}), ...(explicitOverrides?.eqInCurveOverrides || {}) } }
+          : {}),
+      };
     }
 
     const snapInfo = {};
@@ -546,6 +594,18 @@ export function createSpicetifyMcpServer(bridge) {
       loopingStyle: styleValueSchema.describe(
         'Optional outgoing loop style (e.g. "OneBeat", "TwoBeat", "FourBeat", "EightBeat", "SixteenBeat", "HalvingEnd").'
       ),
+      curveTemplate: curveTemplateSchema.describe(
+        'Zero-hole club automation curve template: "hard_drum_swap" (instant 0ms low-end switch at swapAt), "hard_drum_swap_end" (full-overlap swap right on final beat drop), "instant_low_takeover" (keep Track B drums 100% intact from beat 1), "clean_cut_echo" (echo tail + clean cut).'
+      ),
+      swapAt: z
+        .number()
+        .min(0.05)
+        .max(0.98)
+        .optional()
+        .describe('Normalized position 0.05..0.98 for curveTemplate switch point (default 0.5).'),
+      customCurves: customCurvesSchema.describe(
+        'Optional point-by-point custom automation curves for Volume, 3-band EQ (low/mid/high), Filter, and FX.'
+      ),
     },
     async (params) => {
       try {
@@ -596,6 +656,18 @@ export function createSpicetifyMcpServer(bridge) {
       filterFxStyle: styleValueSchema.describe('Optional Filter/FX override.'),
       tailFxStyle: styleValueSchema.describe('Optional Echo/Reverb tail override.'),
       loopingStyle: styleValueSchema.describe('Optional looping style (e.g. "FourBeat", "HalvingEnd").'),
+      curveTemplate: curveTemplateSchema.describe(
+        'Zero-hole club automation curve template ("hard_drum_swap", "hard_drum_swap_end", "instant_low_takeover", "clean_cut_echo").'
+      ),
+      swapAt: z
+        .number()
+        .min(0.05)
+        .max(0.98)
+        .optional()
+        .describe('Normalized switch point 0.05..0.98 for curveTemplate (default 0.5).'),
+      customCurves: customCurvesSchema.describe(
+        'Optional point-by-point custom automation curves for Volume, 3-band EQ, Filter, and FX.'
+      ),
     },
     async (params) => {
       try {
@@ -731,6 +803,232 @@ export function createSpicetifyMcpServer(bridge) {
       try {
         const res = await bridge.call('dj_batch_playlist_features', { playlistUri, offset, limit }, 30000);
         return okResult(analyzePlaylistDjArc(res.playlist, res.tracks));
+      } catch (err) {
+        return errResult(err);
+      }
+    }
+  );
+
+  server.tool(
+    'render_dj_waveform',
+    'Render Spotify’s 50Hz 3-band RGB DJ waveform (blue=lows/kick, orange=mids/vocals, white=highs) as a crisp PNG image returned natively via MCP so multimodal LLMs can VISUALLY inspect kick transients, drum breaks, vocal strips, and Volume/EQ/Filter automation curves before firing a transition. Mode "track" renders a single track overview (or zoomed window); mode "transition" renders a beat-aligned dual-deck transition microscope with automatic Drum-Hole & Vocal-Clash diagnostics.',
+    {
+      mode: z
+        .enum(['track', 'transition'])
+        .optional()
+        .describe('"track" (single track overview) or "transition" (dual-deck aligned overlap). Defaults to "transition" if trackBUri is provided, else "track".'),
+      trackAUri: z
+        .string()
+        .optional()
+        .describe('Track URI (or outgoing Track A in transition mode). Omit in "track" mode to render the currently playing track.'),
+      trackBUri: z
+        .string()
+        .optional()
+        .describe('Incoming Track B URI (required in "transition" mode).'),
+      startMs: z.number().int().min(0).optional().describe('Optional start ms when mode="track" to zoom into a region.'),
+      endMs: z.number().int().min(0).optional().describe('Optional end ms when mode="track" to zoom into a region.'),
+      startAMs: z.number().int().min(0).optional().describe('Custom overlap start in Track A (ms) for mode="transition".'),
+      startBMs: z.number().int().min(0).optional().describe('Custom overlap entry in Track B (ms) for mode="transition".'),
+      durationBars: z.number().int().min(1).max(32).optional().describe('Overlap length in bars for mode="transition".'),
+      durationMs: z.number().int().min(500).max(35000).optional().describe('Overlap length in ms for mode="transition".'),
+      beatmatch: z.boolean().optional().describe('Force beatmatch on/off for mode="transition".'),
+      preset: styleValueSchema.describe('Preset name for mode="transition" curve preview.'),
+      volumeStyle: styleValueSchema.describe('Volume style override for curve preview.'),
+      eqStyle: styleValueSchema.describe('EQ style override for curve preview.'),
+      filterFxStyle: styleValueSchema.describe('Filter FX style override for curve preview.'),
+      curveTemplate: curveTemplateSchema.describe('Zero-hole curve template to preview on top of the 3-band waveforms.'),
+      swapAt: z.number().min(0.05).max(0.98).optional().describe('Normalized switch point 0.05..0.98 for curveTemplate.'),
+      customCurves: customCurvesSchema.describe('Custom point-by-point automation curves to preview on the waveform.'),
+      leadBars: z.number().int().min(0).max(8).default(2).describe('Bars of lead-in and lead-out context around the overlap (default 2).'),
+      savePath: z.string().optional().describe('Optional absolute file path to also save the rendered PNG image.'),
+    },
+    async (params) => {
+      try {
+        const effectiveMode = params.mode || (params.trackBUri ? 'transition' : 'track');
+
+        if (effectiveMode === 'track') {
+          const raw = await bridge.call(
+            'dj_fetch_track_raw',
+            { uri: params.trackAUri, includeAudioAnalysis: true, includeLyrics: true, includeWaveform: true },
+            25000
+          );
+          const brief = buildTrackDjBrief(raw, { includeLyrics: false });
+          const pngBuffer = renderTrackWaveformPng(raw, brief, {
+            startMs: params.startMs ?? 0,
+            endMs: params.endMs ?? null,
+          });
+          if (params.savePath) {
+            fs.mkdirSync(path.dirname(params.savePath), { recursive: true });
+            fs.writeFileSync(params.savePath, pngBuffer);
+          }
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify(
+                  {
+                    ok: true,
+                    mode: 'track',
+                    track: brief.track,
+                    dj: brief.dj,
+                    cuePoints: brief.cuePoints,
+                    savedPath: params.savePath || null,
+                    pngBytes: pngBuffer.length,
+                  },
+                  null,
+                  2
+                ),
+              },
+              {
+                type: 'image',
+                data: pngBuffer.toString('base64'),
+                mimeType: 'image/png',
+              },
+            ],
+          };
+        }
+
+        if (!params.trackAUri || !params.trackBUri) {
+          return errResult('trackAUri and trackBUri are required when mode="transition".');
+        }
+
+        const [{ resolved }, rawA, rawB, nativeCandidates] = await Promise.all([
+          resolveRecipeRpcParams(params),
+          bridge.call(
+            'dj_fetch_track_raw',
+            { uri: params.trackAUri, includeAudioAnalysis: false, includeLyrics: true, includeWaveform: true },
+            25000
+          ),
+          bridge.call(
+            'dj_fetch_track_raw',
+            { uri: params.trackBUri, includeAudioAnalysis: false, includeLyrics: true, includeWaveform: true },
+            25000
+          ),
+          bridge.call('dj_get_native_transition_candidates', { trackAUri: params.trackAUri, trackBUri: params.trackBUri }, 20000).catch(() => null),
+        ]);
+
+        const briefA = buildTrackDjBrief(rawA, { includeLyrics: false });
+        const briefB = buildTrackDjBrief(rawB, { includeLyrics: false });
+
+        // Construct preview recipe matching local beatgrid math
+        const base = nativeCandidates?.autoTransition || nativeCandidates?.beatmatchedCandidate || { overlap: {}, preset: { id: 1, type: 3 } };
+        const gridA = extractBeatGrid(rawA).downbeatsMs;
+        const gridB = extractBeatGrid(rawB).downbeatsMs;
+        const startAMs = resolved.startAMs ?? base.overlap?.startAMs ?? 0;
+        const startBMs = resolved.startBMs ?? base.overlap?.startBMs ?? 0;
+        const durationBars = resolved.durationBars ?? base.overlap?.durationBars ?? 4;
+
+        const measureLocal = (grid, sMs, bars) => {
+          if (!grid.length || !bars) return null;
+          let idx = 0, best = Infinity;
+          for (let i = 0; i < grid.length; i++) {
+            const d = Math.abs(grid[i] - sMs);
+            if (d < best) { best = d; idx = i; }
+          }
+          if (idx + bars < grid.length) return grid[idx + bars] - grid[idx];
+          return null;
+        };
+
+        const localDurA = measureLocal(gridA, startAMs, durationBars);
+        const localDurB = measureLocal(gridB, startBMs, durationBars);
+        const durationMs =
+          resolved.durationMs ??
+          localDurA ??
+          (base.overlap?.durationBars > 0 ? Math.round((base.overlap.durationMs / base.overlap.durationBars) * durationBars) : 8000);
+
+        let speedB = base.overlap?.speedB || 1;
+        if (resolved.beatmatch === false) {
+          speedB = 1;
+        } else if (localDurA && localDurB) {
+          const bestRatio = [localDurB / localDurA, (localDurB * 0.5) / localDurA, (localDurB * 2) / localDurA].sort(
+            (a, b) => Math.abs(1 - a) - Math.abs(1 - b)
+          )[0];
+          if (bestRatio >= 0.85 && bestRatio <= 1.15) speedB = bestRatio;
+        }
+
+        const recipe = {
+          overlap: {
+            ...base.overlap,
+            startAMs,
+            startBMs,
+            durationBars,
+            durationMs,
+            speedA: 1,
+            speedB,
+            isBeatmatched: resolved.beatmatch ?? base.overlap?.isBeatmatched ?? true,
+          },
+          preset: {
+            ...(base.preset || { id: 1, type: 3 }),
+            ...(resolved.presetId !== undefined ? { id: resolved.presetId } : {}),
+            ...(resolved.volumeStyleId !== undefined ? { volumeStyleOverride: { id: resolved.volumeStyleId } } : {}),
+            ...(resolved.eqStyleId !== undefined ? { eqStyleOverride: { id: resolved.eqStyleId } } : {}),
+            ...(resolved.filterFxStyleId !== undefined ? { filterFxStyleOverride: { id: resolved.filterFxStyleId } } : {}),
+            ...(resolved.curveOverrides || {}),
+          },
+        };
+
+        // Fetch Spotify built-in style curves for accurate overlay when customCurves aren't overriding them
+        const styleCurves = await bridge
+          .call(
+            'dj_get_style_curves',
+            {
+              presetId: recipe.preset.id,
+              volumeStyleId: recipe.preset.volumeStyleOverride?.id,
+              eqStyleId: recipe.preset.eqStyleOverride?.id,
+              filterFxStyleId: recipe.preset.filterFxStyleOverride?.id,
+            },
+            10000
+          )
+          .catch(() => null);
+
+        const resolvedCurves = {
+          volumeOut: styleCurves?.volumeStyle?.fadeOutCurves || styleCurves?.volumeStyle?.out,
+          volumeIn: styleCurves?.volumeStyle?.fadeInCurves || styleCurves?.volumeStyle?.in,
+          eqOutLow: styleCurves?.eqStyle?.lowEqOutCurves || styleCurves?.eqStyle?.out?.low,
+          eqInLow: styleCurves?.eqStyle?.lowEqInCurves || styleCurves?.eqStyle?.in?.low,
+          filterOutCutoff: styleCurves?.filterFxStyle?.filterCutoffOutCurves || styleCurves?.filterFxStyle?.out?.cutoff,
+          filterInCutoff: styleCurves?.filterFxStyle?.filterCutoffInCurves || styleCurves?.filterFxStyle?.in?.cutoff,
+        };
+
+        const { pngBuffer, diagnostics } = renderTransitionWaveformPng(
+          rawA,
+          rawB,
+          briefA,
+          briefB,
+          recipe,
+          resolvedCurves,
+          { leadBars: params.leadBars ?? 2 }
+        );
+
+        if (params.savePath) {
+          fs.mkdirSync(path.dirname(params.savePath), { recursive: true });
+          fs.writeFileSync(params.savePath, pngBuffer);
+        }
+
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify(
+                {
+                  ok: true,
+                  mode: 'transition',
+                  summary: formatNativeTransitionSummary(recipe),
+                  diagnostics,
+                  savedPath: params.savePath || null,
+                  pngBytes: pngBuffer.length,
+                },
+                null,
+                2
+              ),
+            },
+            {
+              type: 'image',
+              data: pngBuffer.toString('base64'),
+              mimeType: 'image/png',
+            },
+          ],
+        };
       } catch (err) {
         return errResult(err);
       }

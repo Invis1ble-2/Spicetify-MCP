@@ -3,7 +3,10 @@ import test from 'node:test';
 import {
   analyzeDjTransition,
   analyzePlaylistDjArc,
+  buildCurveTemplateOverrides,
+  buildSpotifyCurveProto,
   buildTrackDjBrief,
+  compileCustomCurves,
   computeBpmCompatibility,
   computeHarmonicCompatibility,
   DJ_EQ_STYLES,
@@ -11,11 +14,13 @@ import {
   DJ_LOOPING_STYLES,
   DJ_PRESETS,
   DJ_VOLUME_STYLES,
+  evaluateSpotifyCurve,
   getCompatibleCamelotKeys,
   pitchClassModeToCamelot,
   resolveStyleId,
   snapMsToBeatGrid,
 } from '../server/dj-analyzer.mjs';
+import { renderTrackWaveformPng, renderTransitionWaveformPng } from '../server/waveform-renderer.mjs';
 
 function makeSyntheticTrack(uri, name, { bpm = 128, camelot = '7A', sharedWord = 'midnight', highLows = true } = {}) {
   const beatDur = 60 / bpm;
@@ -148,4 +153,50 @@ test('analyzePlaylistDjArc scores adjacent transitions and flags rough jumps', (
   assert.ok(arc.transitions[0].flowScore >= 0.85);
   assert.ok(arc.transitions[1].flowScore < 0.5);
   assert.equal(arc.summary.roughTransitionCount, 1);
+});
+
+test('custom curve builder, zero-hole templates, and PNG 3-band waveform renderers work cleanly', () => {
+  const stepCurve = buildSpotifyCurveProto([
+    { position: 0, value: 0.5 },
+    { position: 0.5, value: 0.5 },
+    { position: 0.5, value: 0 },
+    { position: 1, value: 0 },
+  ]);
+  assert.equal(evaluateSpotifyCurve(stepCurve, 0.25), 0.5);
+  assert.equal(evaluateSpotifyCurve(stepCurve, 0.75), 0);
+
+  const tpl = buildCurveTemplateOverrides('hard_drum_swap', { swapAt: 0.5 });
+  assert.ok(tpl.volumeOutCurveOverride);
+  assert.ok(tpl.eqOutCurveOverrides.low);
+  assert.ok(tpl.eqInCurveOverrides.low);
+  assert.equal(evaluateSpotifyCurve(tpl.eqOutCurveOverrides.low, 0.25), 0.5);
+  assert.equal(evaluateSpotifyCurve(tpl.eqInCurveOverrides.low, 0.75), 0.5);
+
+  const custom = compileCustomCurves({
+    volumeOut: [{ position: 0, value: 1 }, { position: 1, value: 0, smooth: true }],
+    eqIn: { low: [{ position: 0, value: 0.5 }, { position: 1, value: 0.5 }] },
+  });
+  assert.ok(custom.volumeOutCurveOverride);
+  assert.ok(custom.eqInCurveOverrides.low);
+
+  const rawA = makeSyntheticTrack('spotify:track:aaa', 'Track A', { bpm: 128, camelot: '7A' });
+  const rawB = makeSyntheticTrack('spotify:track:bbb', 'Track B', { bpm: 128, camelot: '8A' });
+  const briefA = buildTrackDjBrief(rawA);
+  const briefB = buildTrackDjBrief(rawB);
+
+  const trackPng = renderTrackWaveformPng(rawA, briefA);
+  assert.deepEqual([...trackPng.subarray(0, 8)], [137, 80, 78, 71, 13, 10, 26, 10]); // valid PNG header
+
+  const { pngBuffer, diagnostics } = renderTransitionWaveformPng(
+    rawA,
+    rawB,
+    briefA,
+    briefB,
+    {
+      overlap: { startAMs: 7500, startBMs: 0, durationMs: 7500, durationBars: 4, speedB: 1 },
+      preset: { id: 3, ...tpl },
+    }
+  );
+  assert.deepEqual([...pngBuffer.subarray(0, 8)], [137, 80, 78, 71, 13, 10, 26, 10]);
+  assert.equal(diagnostics.drumHolePercent, 0); // zero drum hole with hard_drum_swap!
 });

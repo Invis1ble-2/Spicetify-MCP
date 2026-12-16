@@ -150,7 +150,7 @@ test('Bridge strict mode (requireWsToken) rejects Spotify origin without token',
   }
 });
 
-test('MCP Server exposes all 19 tools + 1 resource and handles calls cleanly', async () => {
+test('MCP Server exposes all 20 tools + 1 resource and handles calls cleanly', async () => {
   const token = 'mcp-test-token-1234567890';
   const bridge = new SpicetifyBridge({ port: 0, token, graphqlHashes: {} });
   const status = await bridge.start();
@@ -199,6 +199,7 @@ test('MCP Server exposes all 19 tools + 1 resource and handles calls cleanly', a
       'playback_control',
       'preview_dj_transition',
       'remove_tracks_from_playlist',
+      'render_dj_waveform',
       'search',
       'set_playlist_mix',
     ]);
@@ -234,6 +235,8 @@ test('MCP Server exposes all 19 tools + 1 resource and handles calls cleanly', a
         preset: 'EchoCut',
         eqStyle: 'center_bass_swap',
         loopingStyle: 'HalvingEnd',
+        curveTemplate: 'hard_drum_swap',
+        swapAt: 0.5,
         snapToBeat: false,
         durationBars: 8,
       },
@@ -244,6 +247,8 @@ test('MCP Server exposes all 19 tools + 1 resource and handles calls cleanly', a
     assert.equal(previewParsed.params.presetId, 15);
     assert.equal(previewParsed.params.eqStyleId, 4);
     assert.equal(previewParsed.params.loopingStyleId, 5);
+    assert.ok(previewParsed.params.curveOverrides?.eqOutCurveOverrides?.low?.curves?.length >= 2);
+    assert.ok(previewParsed.params.curveOverrides?.eqInCurveOverrides?.low?.curves?.length >= 2);
 
     // Read resource
     const resRead = await client.readResource({ uri: 'spotify://now-playing' });

@@ -180,7 +180,279 @@ export function getDjStyleCatalog() {
     filterFxStyles: Object.keys(DJ_FILTER_FX_STYLES),
     tailFxStyles: Object.keys(DJ_TAIL_FX_STYLES),
     loopingStyles: Object.keys(DJ_LOOPING_STYLES),
+    curveTemplates: ['hard_drum_swap', 'hard_drum_swap_end', 'instant_low_takeover', 'clean_cut_echo'],
   };
+}
+
+// =========================================================
+// 1b. Spotify Automation Curve Builder & Zero-Hole Templates
+// =========================================================
+
+export function buildSpotifyCurveProto(waypoints) {
+  if (!Array.isArray(waypoints) || waypoints.length < 2) return undefined;
+  const pts = [...waypoints]
+    .map((p) => ({
+      position: Math.max(0, Math.min(1, Number(p.position ?? p.x ?? 0))),
+      value: Math.max(0, Math.min(1, Number(p.value ?? p.y ?? 0))),
+      smooth: Boolean(p.smooth),
+    }))
+    .sort((a, b) => a.position - b.position);
+
+  const curves = [];
+  for (let i = 0; i < pts.length - 1; i++) {
+    const a = pts[i];
+    const b = pts[i + 1];
+    if (b.position <= a.position) {
+      if (a.value !== b.value) {
+        curves.push({
+          points: [
+            { x: 0, y: a.value },
+            { x: 1, y: b.value },
+          ],
+          start: a.position,
+          end: a.position,
+        });
+      }
+      continue;
+    }
+    if (a.smooth) {
+      curves.push({
+        points: [
+          { x: 0, y: a.value },
+          { x: 1 / 3, y: a.value },
+          { x: 2 / 3, y: b.value },
+          { x: 1, y: b.value },
+        ],
+        start: a.position,
+        end: b.position,
+      });
+    } else {
+      curves.push({
+        points: [
+          { x: 0, y: a.value },
+          { x: 1, y: b.value },
+        ],
+        start: a.position,
+        end: b.position,
+      });
+    }
+  }
+  return { curves, minimum: 0, maximum: 1 };
+}
+
+export function evaluateSpotifyCurve(curveObj, x) {
+  if (!curveObj?.curves?.length) return null;
+  const tClamped = Math.max(0, Math.min(1, x));
+  let seg = curveObj.curves[0];
+  for (const c of curveObj.curves) {
+    if (tClamped >= c.start && tClamped <= c.end) {
+      seg = c;
+      if (c.end > c.start) break;
+    } else if (tClamped > c.end) {
+      seg = c;
+    }
+  }
+  const pts = seg.points || [];
+  if (pts.length === 0) return null;
+  if (pts.length === 1 || seg.end <= seg.start) return pts[pts.length - 1].y;
+  const u = Math.max(0, Math.min(1, (tClamped - seg.start) / (seg.end - seg.start)));
+  if (pts.length === 4) {
+    const inv = 1 - u;
+    return (
+      inv * inv * inv * pts[0].y +
+      3 * inv * inv * u * pts[1].y +
+      3 * inv * u * u * pts[2].y +
+      u * u * u * pts[3].y
+    );
+  }
+  return pts[0].y + (pts[pts.length - 1].y - pts[0].y) * u;
+}
+
+export function buildCurveTemplateOverrides(templateName, { swapAt = 0.5, eqUnity = 0.5 } = {}) {
+  if (!templateName) return null;
+  const s = Math.max(0.05, Math.min(0.98, Number(swapAt) || 0.5));
+  const u = Math.max(0.25, Math.min(1, Number(eqUnity) || 0.5));
+  const flatNeutral = () =>
+    buildSpotifyCurveProto([
+      { position: 0, value: 0.5 },
+      { position: 1, value: 0.5 },
+    ]);
+  const neutralFilter = () => ({ cutoff: flatNeutral(), resonance: flatNeutral() });
+
+  switch (templateName) {
+    case 'hard_drum_swap':
+      // Zero-hole club drum switch: Track A stays 100% loud until swapAt; exact vertical EQ-low step swap, neutral filter!
+      return {
+        volumeOutCurveOverride: buildSpotifyCurveProto([
+          { position: 0, value: 1 },
+          { position: s, value: 1, smooth: true },
+          { position: 1, value: 0 },
+        ]),
+        volumeInCurveOverride: buildSpotifyCurveProto([
+          { position: 0, value: 0.85, smooth: true },
+          { position: s, value: 1 },
+          { position: 1, value: 1 },
+        ]),
+        eqOutCurveOverrides: {
+          low: buildSpotifyCurveProto([
+            { position: 0, value: u },
+            { position: s, value: u },
+            { position: s, value: 0 },
+            { position: 1, value: 0 },
+          ]),
+          mid: flatNeutral(),
+          high: flatNeutral(),
+        },
+        eqInCurveOverrides: {
+          low: buildSpotifyCurveProto([
+            { position: 0, value: 0 },
+            { position: s, value: 0 },
+            { position: s, value: u },
+            { position: 1, value: u },
+          ]),
+          mid: flatNeutral(),
+          high: flatNeutral(),
+        },
+        filterOutCurveOverrides: neutralFilter(),
+        filterInCurveOverrides: neutralFilter(),
+      };
+
+    case 'hard_drum_swap_end':
+      // Full-energy overlap until final beat drop (x=0.96), then instant low-end handoff, neutral filter!
+      return {
+        volumeOutCurveOverride: buildSpotifyCurveProto([
+          { position: 0, value: 1 },
+          { position: 0.96, value: 1 },
+          { position: 1, value: 0 },
+        ]),
+        volumeInCurveOverride: buildSpotifyCurveProto([
+          { position: 0, value: 0.9 },
+          { position: 0.96, value: 1 },
+          { position: 1, value: 1 },
+        ]),
+        eqOutCurveOverrides: {
+          low: buildSpotifyCurveProto([
+            { position: 0, value: u },
+            { position: 0.98, value: u },
+            { position: 0.98, value: 0 },
+            { position: 1, value: 0 },
+          ]),
+          mid: flatNeutral(),
+          high: flatNeutral(),
+        },
+        eqInCurveOverrides: {
+          low: buildSpotifyCurveProto([
+            { position: 0, value: 0 },
+            { position: 0.98, value: 0 },
+            { position: 0.98, value: u },
+            { position: 1, value: u },
+          ]),
+          mid: flatNeutral(),
+          high: flatNeutral(),
+        },
+        filterOutCurveOverrides: neutralFilter(),
+        filterInCurveOverrides: neutralFilter(),
+      };
+
+    case 'instant_low_takeover':
+      // Track A has no drums (outro/breakdown) -> DO NOT strip Track B's kick/bass at all!
+      return {
+        volumeOutCurveOverride: buildSpotifyCurveProto([
+          { position: 0, value: 1 },
+          { position: 0.65, value: 0.85, smooth: true },
+          { position: 1, value: 0 },
+        ]),
+        volumeInCurveOverride: buildSpotifyCurveProto([
+          { position: 0, value: 0.95 },
+          { position: 0.15, value: 1 },
+          { position: 1, value: 1 },
+        ]),
+        eqOutCurveOverrides: {
+          low: buildSpotifyCurveProto([
+            { position: 0, value: 0 },
+            { position: 1, value: 0 },
+          ]),
+          mid: flatNeutral(),
+          high: flatNeutral(),
+        },
+        eqInCurveOverrides: {
+          low: buildSpotifyCurveProto([
+            { position: 0, value: u },
+            { position: 1, value: u },
+          ]),
+          mid: flatNeutral(),
+          high: flatNeutral(),
+        },
+        filterOutCurveOverrides: neutralFilter(),
+        filterInCurveOverrides: neutralFilter(),
+      };
+
+    case 'clean_cut_echo':
+      // Cross-genre / wall-of-sound switch: echo tail on A + instant clean drop into B at swapAt
+      return {
+        volumeOutCurveOverride: buildSpotifyCurveProto([
+          { position: 0, value: 1 },
+          { position: s, value: 1 },
+          { position: s, value: 0 },
+          { position: 1, value: 0 },
+        ]),
+        volumeInCurveOverride: buildSpotifyCurveProto([
+          { position: 0, value: 0 },
+          { position: s, value: 0 },
+          { position: s, value: 1 },
+          { position: 1, value: 1 },
+        ]),
+        eqOutCurveOverrides: { low: flatNeutral(), mid: flatNeutral(), high: flatNeutral() },
+        eqInCurveOverrides: { low: flatNeutral(), mid: flatNeutral(), high: flatNeutral() },
+        filterOutCurveOverrides: neutralFilter(),
+        filterInCurveOverrides: neutralFilter(),
+        fxOutCurveOverrides: {
+          echoDryWet: buildSpotifyCurveProto([
+            { position: 0, value: 0 },
+            { position: Math.max(0, s - 0.18), value: 0 },
+            { position: s, value: 0.72 },
+            { position: 1, value: 0.72 },
+          ]),
+        },
+      };
+
+    default:
+      throw new Error(
+        `Unknown curveTemplate "${templateName}". Valid options: hard_drum_swap, hard_drum_swap_end, instant_low_takeover, clean_cut_echo`
+      );
+  }
+}
+
+export function compileCustomCurves(customCurves) {
+  if (!customCurves || typeof customCurves !== 'object') return null;
+  const out = {};
+  if (customCurves.volumeOut) out.volumeOutCurveOverride = buildSpotifyCurveProto(customCurves.volumeOut);
+  if (customCurves.volumeIn) out.volumeInCurveOverride = buildSpotifyCurveProto(customCurves.volumeIn);
+
+  const compileGroup = (group, keys) => {
+    if (!group || typeof group !== 'object') return undefined;
+    const g = {};
+    for (const k of keys) {
+      if (group[k]) g[k] = buildSpotifyCurveProto(group[k]);
+    }
+    return Object.keys(g).length ? g : undefined;
+  };
+
+  const eqOut = compileGroup(customCurves.eqOut, ['low', 'mid', 'high']);
+  const eqIn = compileGroup(customCurves.eqIn, ['low', 'mid', 'high']);
+  const fltOut = compileGroup(customCurves.filterOut, ['cutoff', 'resonance', 'noiseColor']);
+  const fltIn = compileGroup(customCurves.filterIn, ['cutoff', 'resonance', 'noiseColor']);
+  const fxOut = compileGroup(customCurves.fxOut, ['echoDryWet', 'reverbDryWet', 'delayDryWet']);
+  const fxIn = compileGroup(customCurves.fxIn, ['echoDryWet', 'reverbDryWet', 'delayDryWet']);
+
+  if (eqOut) out.eqOutCurveOverrides = eqOut;
+  if (eqIn) out.eqInCurveOverrides = eqIn;
+  if (fltOut) out.filterOutCurveOverrides = fltOut;
+  if (fltIn) out.filterInCurveOverrides = fltIn;
+  if (fxOut) out.fxOutCurveOverrides = fxOut;
+  if (fxIn) out.fxInCurveOverrides = fxIn;
+
+  return Object.keys(out).length ? out : null;
 }
 
 // =========================================================
@@ -717,12 +989,12 @@ function findWordplayHooks(lyricsA, lyricsB, maxHooks = 12) {
   return hooks;
 }
 
-function buildBarWindows(raw, brief, windowBars = 4, stepBars = 4) {
+function buildBarWindows(raw, fullLyricsLines, windowBars = 4, stepBars = 4) {
   const beatGrid = extractBeatGrid(raw);
   const downbeats = beatGrid.downbeatsMs;
   const segments = raw?.audioData?.segments || [];
   const waveform = raw?.waveform || null;
-  const lyrics = brief?.lyrics?.lines || [];
+  const lyrics = Array.isArray(fullLyricsLines) ? fullLyricsLines : [];
 
   const windows = [];
   if (downbeats.length >= windowBars + 1) {
@@ -781,19 +1053,34 @@ export function formatNativeTransitionSummary(transition) {
       filterFxStyle: styleIdToName(DJ_FILTER_FX_STYLES, p.filterFxStyleOverride?.id),
       tailFxStyle: styleIdToName(DJ_TAIL_FX_STYLES, p.fxStyleOverride?.id),
       loopingStyle: styleIdToName(DJ_LOOPING_STYLES, p.loopingStyleOverride?.id),
+      hasLoopBlocks: Boolean(p.loopingOutBlocksOverride?.blocks?.length),
+      hasCustomCurves: Boolean(
+        p.volumeOutCurveOverride ||
+          p.volumeInCurveOverride ||
+          p.eqOutCurveOverrides ||
+          p.eqInCurveOverrides ||
+          p.filterOutCurveOverrides ||
+          p.filterInCurveOverrides ||
+          p.fxOutCurveOverrides ||
+          p.fxInCurveOverrides
+      ),
     },
   };
 }
 
 export function analyzeDjTransition(rawA, rawB, nativeCandidates = null, { includeLyrics = true, topMatches = 5 } = {}) {
-  const briefA = buildTrackDjBrief(rawA, { includeLyrics, maxLyricLines: 90 });
-  const briefB = buildTrackDjBrief(rawB, { includeLyrics, maxLyricLines: 90 });
+  const briefA = buildTrackDjBrief(rawA, { includeLyrics, maxLyricLines: 180 });
+  const briefB = buildTrackDjBrief(rawB, { includeLyrics, maxLyricLines: 180 });
+
+  // Always use full untrimmed synced lyrics for vocal clash & Wordplay detection
+  const fullLyricsA = parseSyncedLyrics(rawA?.lyrics, extractBeatGrid(rawA).downbeatsMs).lines;
+  const fullLyricsB = parseSyncedLyrics(rawB?.lyrics, extractBeatGrid(rawB).downbeatsMs).lines;
 
   const harmonic = computeHarmonicCompatibility(briefA.dj.camelot, briefB.dj.camelot);
   const bpm = computeBpmCompatibility(briefA.dj.bpm, briefB.dj.bpm);
 
-  const windowsA = buildBarWindows(rawA, briefA, 4, 4);
-  const windowsB = buildBarWindows(rawB, briefB, 4, 4);
+  const windowsA = buildBarWindows(rawA, fullLyricsA, 4, 4);
+  const windowsB = buildBarWindows(rawB, fullLyricsB, 4, 4);
 
   const durA = briefA.track.durationMs || 1;
   const durB = briefB.track.durationMs || 1;
@@ -847,7 +1134,7 @@ export function analyzeDjTransition(rawA, rawB, nativeCandidates = null, { inclu
         timbrePairs.push({ ...entry, score: Number(timbreScore.toFixed(3)) });
       }
 
-      const bothHaveDrums = (wA.wf?.lowAvg ?? 0) >= 80 && (wB.wf?.lowAvg ?? 0) >= 80;
+      const bothHaveDrums = (wA.wf?.lowAvg ?? 0) >= 55 && (wB.wf?.lowAvg ?? 0) >= 55;
       if (bothHaveDrums) {
         const drumScore = grooveSim * 0.65 + (pitchSim ?? 0.5) * 0.2 + (!vocalClash ? 0.15 : 0);
         groovePairs.push({ ...entry, score: Number(drumScore.toFixed(3)) });
@@ -878,7 +1165,7 @@ export function analyzeDjTransition(rawA, rawB, nativeCandidates = null, { inclu
     return chosen;
   };
 
-  const wordplayHooks = findWordplayHooks(briefA.lyrics?.lines || [], briefB.lyrics?.lines || []);
+  const wordplayHooks = findWordplayHooks(fullLyricsA, fullLyricsB);
 
   return {
     compatibility: {

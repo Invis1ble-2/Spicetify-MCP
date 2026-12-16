@@ -1,6 +1,6 @@
 {
   "name": "spicetify-mcp",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Lightweight MCP server bridging AI agents to Spotify Desktop via Spicetify internal APIs",
   "type": "module",
   "bin": {

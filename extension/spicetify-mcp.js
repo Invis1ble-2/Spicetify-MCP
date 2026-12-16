@@ -34,6 +34,7 @@
   async function waitForSpicetify() {
     while (
       !window.Spicetify?.Player ||
+      !window.Spicetify?.CosmosAsync ||
       !window.Spicetify?.Platform?.RootlistAPI ||
       !window.Spicetify?.Platform?.PlaylistAPI
     ) {
@@ -822,7 +823,7 @@
               )
               .catch(() => null)
           : Promise.resolve(null),
-        includeLyrics
+        includeLyrics && Spicetify.CosmosAsync?.get
           ? Spicetify.CosmosAsync.get(
               `https://spclient.wg.spotify.com/color-lyrics/v2/track/${trackId}?format=json&vocalRemoval=false&market=from_token`
             ).catch(() => null)
@@ -863,6 +864,56 @@
         const autoTransition = await mixApi.getAutoTransitionForTrackPair(trackAUri, trackBUri);
         return { autoTransition, beatmatchedCandidate: null, beatmatchOverrideAllowed: false };
       }
+    },
+
+    async dj_get_style_curves({ presetId, volumeStyleId, eqStyleId, filterFxStyleId, loopingStyleId } = {}) {
+      const mixApi = requirePlaylistMixingApi();
+      let volId = volumeStyleId;
+      let eqId = eqStyleId;
+      let fltId = filterFxStyleId;
+      let loopId = loopingStyleId;
+      let presetMeta = null;
+
+      if (Number.isInteger(presetId) && presetId > 0) {
+        try {
+          const pRes = await mixApi.getStylesForPresetIds([presetId]);
+          presetMeta = pRes?.presetStyles?.[0] || null;
+          if (presetMeta) {
+            if (!Number.isInteger(volId)) volId = presetMeta.volumeStyle?.id ?? presetMeta.volumeStyleId;
+            if (!Number.isInteger(eqId)) eqId = presetMeta.eqStyle?.id ?? presetMeta.eqStyleId;
+            if (!Number.isInteger(fltId)) fltId = presetMeta.filterFxStyle?.id ?? presetMeta.filterFxStyleId;
+            if (!Number.isInteger(loopId)) loopId = presetMeta.loopingStyle?.id ?? presetMeta.loopingStyleId;
+          }
+        } catch {
+          // optional
+        }
+      }
+
+      const [volRes, eqRes, fltRes, loopRes] = await Promise.all([
+        Number.isInteger(volId) && volId > 0
+          ? mixApi.getVolumeStylesForVolumeStyleIds([volId], 100).catch(() => null)
+          : Promise.resolve(null),
+        Number.isInteger(eqId) && eqId > 0
+          ? mixApi.getEqStylesForEqStyleIds([eqId], 100).catch(() => null)
+          : Promise.resolve(null),
+        Number.isInteger(fltId) && fltId > 0
+          ? mixApi.getFilterFxStylesForFilterFxStyleIds([fltId], 100).catch(() => null)
+          : Promise.resolve(null),
+        Number.isInteger(loopId) && loopId > 0
+          ? mixApi.getLoopingBlocksForLoopingStyleIds([loopId]).catch(() => null)
+          : Promise.resolve(null),
+      ]);
+
+      return {
+        presetMeta,
+        volumeStyle: volRes?.volumeStyles?.[0] || null,
+        volumeValueSemantics: volRes?.valueSemantics || null,
+        eqStyle: eqRes?.eqStyles?.[0] || null,
+        eqValueSemantics: eqRes?.valueSemantics || null,
+        filterFxStyle: fltRes?.filterFxStyles?.[0] || null,
+        filterFxValueSemantics: fltRes?.valueSemantics || null,
+        loopingBlocks: loopRes?.loopingStyleBlocks?.[0] || null,
+      };
     },
 
     async dj_preview_transition(params = {}) {
@@ -1380,6 +1431,46 @@
     }
   }
 
+  function extractDownbeatsMs(beatsExt) {
+    const beats = beatsExt?.beats || [];
+    const out = [];
+    for (const b of beats) {
+      if (b.value === 1 || (b.downbeatConfidence ?? 0) >= 0.5) {
+        out.push(Math.round((b.time ?? 0) * 1000));
+      }
+    }
+    return out;
+  }
+
+  function measureLocalBarsDurationMs(downbeatsMs, startMs, bars) {
+    if (!Array.isArray(downbeatsMs) || downbeatsMs.length < 2 || !Number.isFinite(bars) || bars <= 0) {
+      return null;
+    }
+    let bestIdx = 0;
+    let bestDist = Infinity;
+    for (let i = 0; i < downbeatsMs.length; i++) {
+      const d = Math.abs(downbeatsMs[i] - startMs);
+      if (d < bestDist) {
+        bestDist = d;
+        bestIdx = i;
+      }
+    }
+    if (bestIdx + bars < downbeatsMs.length) {
+      const dur = downbeatsMs[bestIdx + bars] - downbeatsMs[bestIdx];
+      if (dur >= 500) return dur;
+    }
+    // Extrapolate from nearest local 4-bar span if near end of track
+    const refStart = Math.max(0, Math.min(bestIdx, downbeatsMs.length - 5));
+    const refSpan = Math.min(4, downbeatsMs.length - 1 - refStart);
+    if (refSpan > 0) {
+      const barDur = (downbeatsMs[refStart + refSpan] - downbeatsMs[refStart]) / refSpan;
+      if (barDur >= 300) return Math.round(barDur * bars);
+    }
+    return null;
+  }
+
+  const FIXED_LOOP_BEATS = { 8: 1, 1: 2, 2: 4, 3: 8, 4: 16 };
+
   async function buildNativeTransitionRecipe(mixApi, params) {
     const {
       trackAUri,
@@ -1398,15 +1489,23 @@
       filterFxStyleId,
       fxStyleId,
       loopingStyleId,
+      curveOverrides,
     } = params;
 
-    let candidates = null;
-    try {
-      candidates = await mixApi.getAutoTransitionCandidatesForTrackPair(trackAUri, trackBUri);
-    } catch {
-      const autoTransition = await mixApi.getAutoTransitionForTrackPair(trackAUri, trackBUri);
-      candidates = { autoTransition, beatmatchedCandidate: null };
-    }
+    const metaExt = getMetadataExtensionsApi(mixApi);
+
+    const [candidates, beatsAExt, beatsBExt] = await Promise.all([
+      (async () => {
+        try {
+          return await mixApi.getAutoTransitionCandidatesForTrackPair(trackAUri, trackBUri);
+        } catch {
+          const autoTransition = await mixApi.getAutoTransitionForTrackPair(trackAUri, trackBUri);
+          return { autoTransition, beatmatchedCandidate: null };
+        }
+      })(),
+      fetchTrackMetadataExtensions(metaExt, trackAUri, [217]).catch(() => ({})),
+      fetchTrackMetadataExtensions(metaExt, trackBUri, [217]).catch(() => ({})),
+    ]);
 
     const base =
       mode === 'long'
@@ -1425,37 +1524,65 @@
       // default 35000ms
     }
 
+    const downbeatsA = extractDownbeatsMs(beatsAExt[217]);
+    const downbeatsB = extractDownbeatsMs(beatsBExt[217]);
+
     const overlap = { ...base.overlap };
     if (trackARowId) overlap.trackARowId = trackARowId;
     if (trackBRowId) overlap.trackBRowId = trackBRowId;
 
-    if (Number.isFinite(startAMs)) overlap.startAMs = Math.max(0, Math.round(startAMs));
-    if (Number.isFinite(startBMs)) overlap.startBMs = Math.max(0, Math.round(startBMs));
+    const customStartA = Number.isFinite(startAMs);
+    const customStartB = Number.isFinite(startBMs);
+    if (customStartA) overlap.startAMs = Math.max(0, Math.round(startAMs));
+    if (customStartB) overlap.startBMs = Math.max(0, Math.round(startBMs));
 
-    const bpmA = overlap.bpmA || 0;
+    const baseBarMs =
+      base.overlap.durationBars > 0 && base.overlap.durationMs > 0
+        ? base.overlap.durationMs / base.overlap.durationBars
+        : overlap.bpmA > 0
+          ? 4 * (60000 / overlap.bpmA)
+          : 2000;
+
+    let targetBars = overlap.durationBars;
     if (Number.isFinite(durationBars) && durationBars > 0) {
+      targetBars = durationBars;
       overlap.durationBars = durationBars;
-      if (!Number.isFinite(durationMs) && bpmA > 0) {
-        overlap.durationMs = Math.min(maxLen, Math.max(500, Math.round(durationBars * 4 * (60000 / bpmA))));
+      if (!Number.isFinite(durationMs)) {
+        // Measure EXACT local downbeat-grid duration around startAMs (fixes variable-tempo tracks!)
+        const localDurA = measureLocalBarsDurationMs(downbeatsA, overlap.startAMs, durationBars);
+        const computedMs = localDurA ?? Math.round(baseBarMs * durationBars);
+        overlap.durationMs = Math.min(maxLen, Math.max(500, computedMs));
       }
     }
     if (Number.isFinite(durationMs) && durationMs > 0) {
       overlap.durationMs = Math.min(maxLen, Math.max(500, Math.round(durationMs)));
-      if (!Number.isFinite(durationBars) && bpmA > 0) {
-        overlap.durationBars = Math.max(1, Math.round(overlap.durationMs / (4 * (60000 / bpmA))));
+      if (!Number.isFinite(durationBars) && baseBarMs > 0) {
+        targetBars = Math.max(1, Math.round(overlap.durationMs / baseBarMs));
+        overlap.durationBars = targetBars;
       }
     }
 
+    // Recompute exact local beatmatched speedB from real local bar durations when beatmatched
     let beatmatchPreference = base.beatmatchPreference ?? 0;
     if (beatmatch === false) {
       overlap.isBeatmatched = false;
       overlap.speedA = 1;
       overlap.speedB = 1;
       beatmatchPreference = 1; // BEATMATCH_PREFERENCE_OFF
-    } else if (beatmatch === true) {
+    } else if (beatmatch === true || (beatmatch === undefined && overlap.isBeatmatched)) {
       overlap.isBeatmatched = true;
       overlap.speedA = 1;
-      if (overlap.bpmA > 0 && overlap.bpmB > 0 && (!overlap.speedB || overlap.speedB === 1)) {
+      const localDurA = measureLocalBarsDurationMs(downbeatsA, overlap.startAMs, targetBars);
+      const localDurB = measureLocalBarsDurationMs(downbeatsB, overlap.startBMs, targetBars);
+      if (localDurA && localDurB && (customStartA || customStartB || Number.isFinite(durationBars) || !overlap.speedB || overlap.speedB === 1)) {
+        const direct = localDurB / localDurA;
+        const half = (localDurB * 0.5) / localDurA;
+        const dbl = (localDurB * 2) / localDurA;
+        const bestRatio = [direct, half, dbl].sort((a, b) => Math.abs(1 - a) - Math.abs(1 - b))[0];
+        if (bestRatio >= 0.85 && bestRatio <= 1.15) {
+          overlap.speedB = bestRatio;
+        }
+      } else if (overlap.bpmA > 0 && overlap.bpmB > 0 && (!overlap.speedB || overlap.speedB === 1)) {
         const direct = overlap.bpmA / overlap.bpmB;
         const half = overlap.bpmA / (overlap.bpmB * 2);
         const dbl = overlap.bpmA / (overlap.bpmB / 2);
@@ -1464,7 +1591,7 @@
           overlap.speedB = bestRatio;
         }
       }
-      beatmatchPreference = 2; // BEATMATCH_PREFERENCE_ON
+      if (beatmatch === true) beatmatchPreference = 2; // BEATMATCH_PREFERENCE_ON
     }
 
     const basePreset = base.preset || { id: 1, type: 3 };
@@ -1477,7 +1604,40 @@
     if (Number.isInteger(eqStyleId)) preset.eqStyleOverride = { id: eqStyleId };
     if (Number.isInteger(filterFxStyleId)) preset.filterFxStyleOverride = { id: filterFxStyleId };
     if (Number.isInteger(fxStyleId)) preset.fxStyleOverride = { id: fxStyleId };
-    if (Number.isInteger(loopingStyleId)) preset.loopingStyleOverride = { id: loopingStyleId };
+    if (Number.isInteger(loopingStyleId) && loopingStyleId > 0) {
+      preset.loopingStyleOverride = { id: loopingStyleId };
+      // Fetch real Spotify looping blocks (required for HalvingEnd & custom beat loops!)
+      try {
+        const loopRes = await mixApi.getLoopingBlocksForLoopingStyleIds([loopingStyleId]);
+        const entry = loopRes?.loopingStyleBlocks?.find((b) => b?.style?.id === loopingStyleId);
+        const blocks = entry?.out?.blocks;
+        if (Array.isArray(blocks) && blocks.length > 0) {
+          preset.loopingOutBlocksOverride = { blocks };
+        } else if (FIXED_LOOP_BEATS[loopingStyleId]) {
+          preset.loopingOutBlocksOverride = {
+            blocks: [{ type: 1, beats: FIXED_LOOP_BEATS[loopingStyleId], start: 0, end: 1 }],
+          };
+        }
+      } catch {
+        if (FIXED_LOOP_BEATS[loopingStyleId]) {
+          preset.loopingOutBlocksOverride = {
+            blocks: [{ type: 1, beats: FIXED_LOOP_BEATS[loopingStyleId], start: 0, end: 1 }],
+          };
+        }
+      }
+    }
+
+    // Apply point-by-point custom automation curve overrides (Volume, 3-band EQ, Filter, FX)
+    if (curveOverrides && typeof curveOverrides === 'object') {
+      if (curveOverrides.volumeOutCurveOverride) preset.volumeOutCurveOverride = curveOverrides.volumeOutCurveOverride;
+      if (curveOverrides.volumeInCurveOverride) preset.volumeInCurveOverride = curveOverrides.volumeInCurveOverride;
+      if (curveOverrides.eqOutCurveOverrides) preset.eqOutCurveOverrides = curveOverrides.eqOutCurveOverrides;
+      if (curveOverrides.eqInCurveOverrides) preset.eqInCurveOverrides = curveOverrides.eqInCurveOverrides;
+      if (curveOverrides.filterOutCurveOverrides) preset.filterOutCurveOverrides = curveOverrides.filterOutCurveOverrides;
+      if (curveOverrides.filterInCurveOverrides) preset.filterInCurveOverrides = curveOverrides.filterInCurveOverrides;
+      if (curveOverrides.fxOutCurveOverrides) preset.fxOutCurveOverrides = curveOverrides.fxOutCurveOverrides;
+      if (curveOverrides.fxInCurveOverrides) preset.fxInCurveOverrides = curveOverrides.fxInCurveOverrides;
+    }
 
     return {
       ...base,
